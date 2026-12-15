@@ -396,6 +396,16 @@ public static class OperationExamplesRegistry
             ["discovery", "catalog", "search"]),
 
         Example(
+            "target-catalog-search",
+            OperationSearch.TargetOperationName,
+            "Search advertised target capabilities",
+            "Rank compatible host operations advertised for an exact discovered target generation.",
+            """{"query":"document save","limit":8}""",
+            ["discovery", "catalog", "target"],
+            [new("core.targets.list", "Select a running target generation first.")],
+            ["Capability advertisement is not a guarantee of responsiveness or authorization."]),
+
+        Example(
             "catalog-describe",
             "core.operation.describe",
             "Describe one registered operation",

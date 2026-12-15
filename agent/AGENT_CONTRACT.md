@@ -25,7 +25,7 @@ For a new Adobe task:
 3. search `core.operations.search` with intent and optional filters; use `core.operations.list` only when exhaustive discovery is needed
 4. inspect `core.operation.describe` for relevant operations
 5. `ComTool.Cli.exe targets`
-6. query `core.target.capabilities` for the exact target generation
+6. query `core.target.operations.search` or `core.target.capabilities` for the exact target generation; capability advertisements may be cached and do not certify dispatch readiness
 7. query `core.operation.examples` when an input shape is unfamiliar
 8. execute the least-powerful operation that satisfies the task
 

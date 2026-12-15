@@ -1,6 +1,7 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants as bufferConstants } from 'node:buffer';
 import { createReadStream } from 'node:fs';
-import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, extname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
@@ -75,7 +76,7 @@ export class ComToolRunner {
     this.#onEvent = typeof onEvent === 'function' ? onEvent : null;
 
     if (this.#onEvent) {
-      this.#client.on('event', event => this.#onEvent(event));
+      this.#client.on('event', event => this.#notify(event));
     }
   }
 
@@ -328,7 +329,7 @@ export class ComToolRunner {
       maxBytes,
       'maxBytes',
       1,
-      Number.MAX_SAFE_INTEGER
+      bufferConstants.MAX_LENGTH
     );
 
     const described = await this.describeArtifact(artifactId, {
@@ -341,7 +342,8 @@ export class ComToolRunner {
       !descriptor ||
       !Number.isSafeInteger(descriptor.byteCount) ||
       descriptor.byteCount < 0 ||
-      typeof descriptor.sha256 !== 'string'
+      descriptor.artifactId !== artifactId.trim() ||
+      typeof descriptor.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(descriptor.sha256)
     ) {
       throw new RunnerControlError(
         'artifact_descriptor_invalid',
@@ -357,7 +359,9 @@ export class ComToolRunner {
       );
     }
 
-    const chunks = [];
+    // One destination allocation; each decoded page is discarded after copying.
+    const content = Buffer.allocUnsafe(descriptor.byteCount);
+    const hash = createHash('sha256');
     let offset = 0;
     while (offset < descriptor.byteCount) {
       const length = Math.min(
@@ -385,6 +389,10 @@ export class ComToolRunner {
         );
       }
 
+      if (typeof page.contentBase64 !== 'string' ||
+          page.contentBase64.length !== 4 * Math.ceil(length / 3)) {
+        throw new RunnerControlError('artifact_page_encoding_invalid', 'Artifact page has invalid base64 size or type.');
+      }
       const bytes = Buffer.from(page.contentBase64, 'base64');
       if (bytes.length !== length) {
         throw new RunnerControlError(
@@ -394,12 +402,15 @@ export class ComToolRunner {
         );
       }
 
-      chunks.push(bytes);
+      if (bytes.toString('base64') !== page.contentBase64) {
+        throw new RunnerControlError('artifact_page_encoding_invalid', 'Artifact page is not canonical base64.');
+      }
+      bytes.copy(content, offset);
+      hash.update(bytes);
       offset += length;
     }
 
-    const content = Buffer.concat(chunks, descriptor.byteCount);
-    const sha256 = createHash('sha256').update(content).digest('hex');
+    const sha256 = hash.digest('hex');
     if (sha256 !== descriptor.sha256) {
       throw new RunnerControlError(
         'artifact_hash_mismatch',
@@ -885,11 +896,7 @@ export class ComToolRunner {
       };
 
       if (artifactDir) {
-        run.artifactPath = await this.writeArtifact(
-          artifactDir,
-          requestId,
-          run
-        );
+        await this.#persistRunArtifact(artifactDir, run);
       }
 
       this.#emit('runner.script.finished', {
@@ -952,11 +959,7 @@ export class ComToolRunner {
       }
 
       if (artifactDir) {
-        failed.artifactPath = await this.writeArtifact(
-          artifactDir,
-          requestId,
-          failed
-        );
+        await this.#persistRunArtifact(artifactDir, failed);
       }
 
       return failed;
@@ -1166,11 +1169,7 @@ export class ComToolRunner {
       };
 
       if (artifactDir) {
-        run.artifactPath = await this.writeArtifact(
-          artifactDir,
-          requestId,
-          run
-        );
+        await this.#persistRunArtifact(artifactDir, run);
       }
 
       this.#emit('runner.script.finished', {
@@ -1238,11 +1237,7 @@ export class ComToolRunner {
       }
 
       if (artifactDir) {
-        failed.artifactPath = await this.writeArtifact(
-          artifactDir,
-          requestId,
-          failed
-        );
+        await this.#persistRunArtifact(artifactDir, failed);
       }
 
       return failed;
@@ -1353,33 +1348,43 @@ export class ComToolRunner {
     }
 
     if (artifactDir) {
-      test.artifactPath = await this.writeArtifact(
-        artifactDir,
-        test.requestId,
-        test
-      );
+      await this.#persistRunArtifact(artifactDir, test);
     }
 
     return test;
+  }
+
+  async #persistRunArtifact(directory, run) {
+    try {
+      run.artifactPath = await this.writeArtifact(directory, run.requestId, run);
+    } catch (error) {
+      // Local evidence persistence is independent of the Adobe execution outcome.
+      // Never replace a confirmed result or discard an ambiguous recovery identity.
+      run.artifactError = serializeUnknownError(error);
+    }
   }
 
   async writeArtifact(directory, requestId, value) {
     const root = resolve(directory);
     await mkdir(root, { recursive: true });
 
-    const safeId = requestId
-      .replace(/[^A-Za-z0-9_.-]/g, '_')
-      .slice(0, 128);
-    const path = join(root, `${safeId}.json`);
-    const temp = `${path}.tmp-${process.pid}-${Date.now()}`;
-
-    await writeFile(
-      temp,
-      JSON.stringify(redactForArtifact(value), null, 2) + '\n',
-      { encoding: 'utf8', flag: 'wx' }
-    );
-    await rename(temp, path);
-    return path;
+    requireNonEmptyString(requestId, 'requestId');
+    const safeId = requestId.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 80);
+    // Digest distinguishes sanitized collisions and Windows case-insensitive names.
+    const digest = createHash('sha256').update(requestId).digest('hex');
+    const path = join(root, `run-${safeId}-${digest}.json`);
+    const temp = join(root, `.comtool-tmp-${randomUUID()}`);
+    try {
+      await writeFile(
+        temp,
+        JSON.stringify(redactForArtifact(value), null, 2) + '\n',
+        { encoding: 'utf8', flag: 'wx' }
+      );
+      await rename(temp, path);
+      return path;
+    } finally {
+      await rm(temp, { force: true }).catch(() => {});
+    }
   }
 
   #requireOk(result, kind) {
@@ -1392,8 +1397,17 @@ export class ComToolRunner {
     );
   }
 
+  #notify(event) {
+    try {
+      // Observers are diagnostics, never part of operation settlement.
+      Promise.resolve(this.#onEvent?.(event)).catch(() => {});
+    } catch {
+      // A synchronous observer failure cannot change execution truth.
+    }
+  }
+
   #emit(event, fields = {}) {
-    this.#onEvent?.({
+    this.#notify({
       timestamp: new Date().toISOString(),
       event,
       ...fields

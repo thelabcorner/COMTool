@@ -65,7 +65,7 @@ core.targets.list
 core.target.capabilities
 ```
 
-Search is catalog-only, not proof of live host support. Follow `nextOffset` only when more results are useful. Use `core.operations.list` for an exhaustive listing.
+For a selected generation, add `--target <id>` (and `--lease <id>` when held) to the CLI search. Global search is catalog-only, not proof of live host support. Once a strong target is selected, use `core.target.operations.search` with that target (and lease when held) for the compatible advertised host-operation subset. Follow `nextOffset` only when more results are useful. Use `core.operations.list` for an exhaustive listing.
 
 Use `knowledge.*` operations for Illustrator COM signatures, enums, and
 navigation rather than guessing.

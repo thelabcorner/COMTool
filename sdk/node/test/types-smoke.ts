@@ -134,6 +134,10 @@ async function exercise(client: ComToolClient, target: TargetDescriptor) {
 
   const status: OperationResult = await session.status();
   status.ok;
+  const targetSearch = await session.searchOperations({ query: 'document save' });
+  targetSearch.result?.value?.target.id;
+  const capabilities = await session.capabilities();
+  capabilities.result?.value?.capabilities[0]?.supported;
 
   const lease = await session.acquireLease({ ttlMs: 300_000 });
   lease.id;

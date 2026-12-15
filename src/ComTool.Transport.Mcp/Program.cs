@@ -548,7 +548,7 @@ internal sealed class AdobeTools(RuntimeBridge bridge)
         "Execute one versioned COM Tool operation through the shared runtime. " +
         "Returns the canonical OperationResult JSON. Find relevant operations with core.operations.search (query, host, scope, readOnly, requiresLease, limit, offset); " +
         "inspect core.operation.describe and core.operation.examples for selected hits; select a strong target with core.targets.list " +
-        "and check core.target.capabilities before mutation. Use a stable requestId and required lease. " +
+        "and use core.target.operations.search or core.target.capabilities to check advertised support before mutation. Use a stable requestId and required lease. " +
         "Never automatically replay an ambiguous or started mutation; inspect its durable incident first.")]
     public Task<string> ExecuteAsync(
         [System.ComponentModel.Description(

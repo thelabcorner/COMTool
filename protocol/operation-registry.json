@@ -105,6 +105,16 @@
                            "mutationResolution":  "fixed"
                        },
                        {
+                           "name":  "core.target.operations.search",
+                           "version":  "1",
+                           "mutationClass":  "read_only",
+                           "requiresTarget":  true,
+                           "executionScope":  "runtime",
+                           "host":  null,
+                           "requiresLease":  false,
+                           "mutationResolution":  "fixed"
+                       },
+                       {
                            "name":  "core.target.capabilities",
                            "version":  "1",
                            "mutationClass":  "read_only",

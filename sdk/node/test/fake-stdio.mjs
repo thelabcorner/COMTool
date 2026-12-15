@@ -91,6 +91,14 @@ for await (const line of rl) {
       if (request.input?.query === 'malformed') response.result.value.count = 99;
       break;
 
+    case 'core.target.operations.search':
+      response = success(request, {
+        total: 1, count: 1, offset: 0, limit: request.input?.limit ?? 8,
+        nextOffset: null, catalogOnly: false, target: request.target,
+        operations: [operationDescriptor('script.eval', true, true, 'host', 'illustrator', 'unknown', 'declared_or_unknown')]
+      });
+      break;
+
     case 'core.operation.describe': {
       const name = request.input?.name;
       const known = {
@@ -304,7 +312,8 @@ for await (const line of rl) {
         isPartial:
           offset !== 0 ||
           content.length !== artifactContent.length,
-        contentBase64: content.toString('base64')
+        contentBase64: request.input?.artifactId === 'art_bad_encoding'
+          ? content.toString('base64').replace(/.$/, '!') : content.toString('base64')
       });
       break;
       }

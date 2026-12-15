@@ -96,6 +96,44 @@ public sealed class OperationSearchTests
         Assert.Equal(JsonValueKind.Null, page.GetProperty("nextOffset").ValueKind);
     }
 
+    [Fact]
+    public void TargetSearchIntersectsSupportedCompatibleHostCapabilitiesBeforePaging()
+    {
+        var target = new TargetRef("illustrator", "illustrator:fixture", 0);
+        CapabilityDescriptor Cap(string name, bool supported = true, string version = "1",
+            MutationClass? mutation = null, string host = "illustrator") => new()
+        {
+            Name = name, Supported = supported, Version = version, Host = host,
+            MutationClass = mutation ?? (BuiltInOperations.Catalog.TryGet(name, out var d)
+                ? d.MutationClass : MutationClass.ReadOnly)
+        };
+        var caps = new[]
+        {
+            Cap("illustrator.document.save"),
+            Cap("illustrator.document.save"), // duplicate advertisement
+            Cap("illustrator.document.saveAs", supported: false),
+            Cap("illustrator.document.open", version: "999"),
+            Cap("illustrator.document.close", mutation: MutationClass.ReadOnly),
+            Cap("illustrator.document.create", host: "photoshop"),
+            Cap("core.runtime.health"), // runtime operation, not host capability
+            Cap("plugin.future.unknown")
+        };
+        var request = Request("""{"limit":1}""") with
+        {
+            Operation = OperationSearch.TargetOperationName,
+            Target = target
+        };
+        var result = OperationSearch.Execute(request, target, caps);
+        Assert.True(result.Ok, result.Error?.Message);
+        var page = result.Result!.Value!.Value;
+        Assert.False(page.GetProperty("catalogOnly").GetBoolean());
+        Assert.Equal(target.Id, page.GetProperty("target").GetProperty("id").GetString());
+        Assert.Equal(1, page.GetProperty("total").GetInt32());
+        Assert.Equal("illustrator.document.save", page.GetProperty("operations")[0].GetProperty("name").GetString());
+        Assert.Equal(JsonValueKind.Null, page.GetProperty("nextOffset").ValueKind);
+        Assert.False(OperationSearch.Execute(request).Ok);
+    }
+
     private static JsonElement Search(string input)
     {
         var result = OperationSearch.Execute(Request(input));

@@ -279,6 +279,21 @@ public sealed class RuntimeStateLayoutTests : IDisposable
     }
 
     [Fact]
+    public async Task TargetOperationSearchRejectsMissingTargetBeforeDiscovery()
+    {
+        await using var runtime = new RuntimeSupervisor(["illustrator"],
+            new WorkerBrokerOptions { WorkerExecutablePath = Path.Combine(_root, "unused-worker.exe") }, _root);
+        var result = await runtime.ExecuteAsync(new OperationRequest
+        {
+            ProtocolVersion = ProtocolVersion.Current, Id = "target-search-no-target",
+            Operation = "core.target.operations.search", Input = JsonSerializer.SerializeToElement(new { })
+        });
+        Assert.False(result.Ok);
+        Assert.Equal("target_required", result.Error?.Kind);
+        Assert.Equal(ExecutionState.NotStarted, result.Error?.Execution);
+    }
+
+    [Fact]
     public async Task RuntimeOperationDescribeRejectsUnknownNameWithoutHostDiscovery()
     {
         await using var runtime = new RuntimeSupervisor(

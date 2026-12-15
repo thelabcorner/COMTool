@@ -40,6 +40,8 @@ await client.close();
 
 For context-efficient discovery, use `runner.searchOperations({ query: 'document save', host: 'illustrator', limit: 8 })`. Search ranks canonical names and checked-in example terms, returns only compact operation metadata, and supports deterministic pagination with `nextOffset`. Filters include `scope`, `requiresLease`, and `readOnly` (fixed read-only policy only). The result is catalog-only, not a guarantee of live target capability. Inspect `describeOperation(name)` and `operationExamples({ operation: name })` before dispatching unfamiliar operations.
 
+For a selected generation, `session.searchOperations(query)` returns a canonical result containing only compatible, supported host capabilities advertised for that generation. It uses the same ranking and pagination, not a client-side postfilter. Advertisement is not a guarantee of host responsiveness or authorization.
+
 The client keeps one persistent stdio proxy alive and correlates concurrent responses by request ID. Completion order is intentionally independent of submission order: the proxy can dispatch overlapping requests over separate pooled runtime-pipe connections, allowing a control/recovery call to complete while another execution request remains blocked. The proxy itself admits bounded concurrent NDJSON requests and leases independent pooled runtime-pipe connections, so a later runtime-only control request is not head-of-line blocked behind a hung host execution.
 
 It does not retry requests after bytes may have been submitted. Transport loss after submission is classified conservatively as ambiguous. `ComToolTransportError` preserves `submitted`, `requestId`, and `operation` for every in-flight request it rejects, including auto-generated IDs, so callers can inspect/reconcile the exact durable request instead of inventing a new mutation identity.
@@ -115,8 +117,8 @@ Runtime-owned large-result artifacts are retrieved by opaque ID only.
 performs one explicitly bounded protocol read, and `readArtifactAll()` pages
 the artifact in at most 512 KiB chunks, pins the descriptor across every page,
 reassembles in order, and verifies the final SHA-256 before returning the bytes.
-This runtime artifact surface is separate from the optional local JSON run-log
-files produced by `writeArtifact()` / `artifactDir`.
+The SDK assembles pages into one preallocated destination buffer and validates canonical base64 plus the pinned SHA-256. This runtime artifact surface is separate from the optional local JSON run-log
+files produced by `writeArtifact()` / `artifactDir`. Local run-log filenames include a digest of the exact request ID to avoid sanitization and case-folding collisions. Use the returned `artifactPath` rather than guessing the filename. A local persistence failure is reported separately as `artifactError`; it never changes the execution classification or justifies replay.
 
 ## Local CI / real-engine runtime ownership
 

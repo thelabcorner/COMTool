@@ -242,8 +242,10 @@ public sealed class CliStdioConcurrencyTests
         }
     }
 
-    [Fact]
-    public async Task OperationSearchCommandUsesCanonicalRuntimeRequest()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OperationSearchCommandUsesCanonicalRuntimeRequest(bool targeted)
     {
         var pipeName = $"comtool-v2-cli-search-{Guid.NewGuid():N}";
         using var cts = new CancellationTokenSource();
@@ -251,7 +253,13 @@ public sealed class CliStdioConcurrencyTests
         var server = new RuntimePipeServer((request, _) =>
         {
             seen.TrySetResult(request);
-            return Task.FromResult(ComTool.Runtime.OperationSearch.Execute(request));
+            if (!targeted) return Task.FromResult(ComTool.Runtime.OperationSearch.Execute(request));
+            var capabilities = new[] { new CapabilityDescriptor
+            {
+                Name = "illustrator.document.save", Version = "1",
+                MutationClass = MutationClass.DocumentLifecycle, Supported = true, Host = "illustrator"
+            } };
+            return Task.FromResult(ComTool.Runtime.OperationSearch.Execute(request, request.Target, capabilities));
         }, pipeName);
         var serverTask = server.RunAsync(cts.Token);
         var cliDll = Path.Combine(AppContext.BaseDirectory, "ComTool.Cli.dll");
@@ -267,6 +275,13 @@ public sealed class CliStdioConcurrencyTests
         foreach (var arg in new[] { cliDll, "operations-search", "--query", "document save",
             "--host", "illustrator", "--requires-lease", "--limit", "2", "--pipe", pipeName })
             process.StartInfo.ArgumentList.Add(arg);
+        if (targeted)
+        {
+            process.StartInfo.ArgumentList.Add("--target");
+            process.StartInfo.ArgumentList.Add("illustrator:fixture");
+            process.StartInfo.ArgumentList.Add("--lease");
+            process.StartInfo.ArgumentList.Add(new string('A', 64));
+        }
         try
         {
             Assert.True(process.Start());
@@ -275,13 +290,19 @@ public sealed class CliStdioConcurrencyTests
             await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
             Assert.True(process.ExitCode == 0, await stderr);
             var request = await seen.Task.WaitAsync(TimeSpan.FromSeconds(2));
-            Assert.Equal("core.operations.search", request.Operation);
-            Assert.Null(request.Target);
+            Assert.Equal(targeted ? "core.target.operations.search" : "core.operations.search", request.Operation);
+            if (targeted)
+            {
+                Assert.Equal("illustrator:fixture", request.Target?.Id);
+                Assert.Equal(new string('A', 64), request.Policy?.LeaseId);
+            }
+            else Assert.Null(request.Target);
             Assert.Equal("document save", request.Input.GetProperty("query").GetString());
             Assert.True(request.Input.GetProperty("requiresLease").GetBoolean());
             var result = ProtocolJson.DeserializeResult(await stdout);
             Assert.True(result.Ok, result.Error?.Message);
-            Assert.Equal(2, result.Result!.Value!.Value.GetProperty("count").GetInt32());
+            Assert.Equal(targeted ? 1 : 2, result.Result!.Value!.Value.GetProperty("count").GetInt32());
+            Assert.Equal(!targeted, result.Result!.Value!.Value.GetProperty("catalogOnly").GetBoolean());
         }
         finally
         {

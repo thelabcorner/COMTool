@@ -327,6 +327,7 @@ Core runtime operations include:
 - `core.incidents.list`
 - `core.incident.resolve`
 - `core.targets.list`
+- `core.target.operations.search` - ranked search restricted to compatible advertised host capabilities for an exact target generation.
 - `core.target.capabilities`
 - `core.target.status`
 - `core.target.snapshot`

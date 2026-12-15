@@ -1313,6 +1313,23 @@ public sealed partial class RuntimeSupervisor : IAsyncDisposable
                     clock.Elapsed.TotalMilliseconds);
             }
 
+            case OperationSearch.TargetOperationName:
+            {
+                var managed = await ResolveLiveTargetAsync(request.Target!, cancellationToken)
+                    .ConfigureAwait(false);
+                return await managed.Supervisor.WithLeaseAccessAsync(
+                    request.Policy?.LeaseId, requiresLease: false, _ =>
+                    {
+                        var result = OperationSearch.Execute(request, managed.Descriptor.Target,
+                            managed.Descriptor.Capabilities);
+                        return Task.FromResult(result with
+                        {
+                            TargetState = managed.Supervisor.State.State,
+                            Timing = new OperationTiming(TotalMs: clock.Elapsed.TotalMilliseconds)
+                        });
+                    }, cancellationToken).ConfigureAwait(false);
+            }
+
             case "core.target.capabilities":
             {
                 var managed = await ResolveLiveTargetAsync(

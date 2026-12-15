@@ -1210,3 +1210,85 @@ test('operation search discovers compact catalog pages and rejects malformed met
     await assert.rejects(runner.searchOperations({ query: 'malformed' }), /malformed operation search/);
   } finally { await runner.close(); }
 });
+test('artifact persistence failure preserves confirmed and ambiguous execution truth', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'comtool-v2-evidence-'));
+  const notDirectory = join(directory, 'not-a-directory');
+  const script = join(directory, 'ambiguous.jsx');
+  await writeFile(notDirectory, 'file');
+  await writeFile(script, '42;');
+  const runner = new ComToolRunner({ client: createClient(), onEvent(event) {
+    if (event.event === 'runner.script.finished') throw new Error('diagnostic observer failed');
+    return Promise.reject(new Error('async diagnostic observer failed'));
+  } });
+  try {
+    const completed = await runner.runEval({ source: '6*7', artifactDir: notDirectory });
+    assert.equal(completed.classification, 'completed');
+    assert.equal(completed.exitCode, 0);
+    assert.equal(completed.value, 42);
+    assert.equal(completed.lease.retained, false);
+    assert.ok(completed.artifactError?.message);
+    assert.equal(completed.artifactPath, undefined);
+
+    const ambiguous = await runner.runFile({ path: script, artifactDir: notDirectory });
+    assert.equal(ambiguous.classification, 'ambiguous');
+    assert.equal(ambiguous.exitCode, 2);
+    assert.equal(ambiguous.lease.retained, true);
+    assert.equal(ambiguous.recovery.available, true);
+    assert.equal(ambiguous.operation.id, ambiguous.requestId);
+    assert.ok(ambiguous.artifactError?.message);
+
+    const tested = await runner.testEval({ source: '6*7', expected: 42, artifactDir: notDirectory });
+    assert.equal(tested.verdict, 'passed');
+    assert.ok(tested.artifactError?.message);
+  } finally {
+    await runner.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('local artifact paths distinguish sanitized and case-folded IDs; concurrent writes settle', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'comtool-v2-evidence-'));
+  const runner = new ComToolRunner({ client: createClient() });
+  try {
+    const ids = ['same:id', 'same/id', 'Same/id', 'CON', 'same:id'];
+    const paths = await Promise.all(ids.map(id => runner.writeArtifact(directory, id, { id })));
+    assert.equal(new Set(paths.map(path => path.toLowerCase())).size, 4);
+    assert.equal(paths[0], paths[4]);
+    for (let i = 0; i < ids.length; i++) {
+      assert.equal(JSON.parse(await readFile(paths[i], 'utf8')).id, ids[i]);
+    }
+  } finally {
+    await runner.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('artifact paging rejects noncanonical encoding and returns exact bytes', async () => {
+  const runner = new ComToolRunner({ client: createClient() });
+  try {
+    const result = await runner.readArtifactAll('art_fake', { chunkBytes: 5 });
+    assert.equal(result.content.toString(), 'artifact-content-paged');
+    await assert.rejects(runner.readArtifactAll('art_bad_encoding', { chunkBytes: 5 }),
+      /canonical base64|decoded to/);
+  } finally { await runner.close(); }
+});
+
+test('session target search preserves exact target and bound lease on the canonical operation', async () => {
+  const runner = new ComToolRunner({ client: createClient() });
+  try {
+    const session = await runner.openSession();
+    const lease = await session.acquireLease();
+    const execute = runner.client.execute.bind(runner.client);
+    runner.client.execute = (operation, input, options) => {
+      if (operation === 'core.target.operations.search') assert.equal(options.policy.leaseId, lease.id);
+      return execute(operation, input, options);
+    };
+    const result = await session.searchOperations({ query: 'script eval', limit: 1 });
+    assert.equal(result.operation, 'core.target.operations.search');
+    const page = unwrapProtocolValue(result.result);
+    assert.equal(page.catalogOnly, false);
+    assert.deepEqual(page.target, session.target.target);
+    assert.equal(page.operations[0].name, 'script.eval');
+    await session.releaseLease();
+  } finally { await runner.close(); }
+});

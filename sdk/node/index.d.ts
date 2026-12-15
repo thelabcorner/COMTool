@@ -105,7 +105,21 @@ export interface OperationSearchResult {
   limit: number;
   nextOffset: number | null;
   catalogOnly: true;
+  target?: null;
   operations: OperationSearchHit[];
+}
+
+export interface TargetOperationSearchResult extends Omit<OperationSearchResult, 'catalogOnly' | 'target'> {
+  catalogOnly: false;
+  target: TargetRef;
+}
+
+export interface TargetCapabilitiesResult {
+  target: TargetRef;
+  capabilities: CapabilityDescriptor[];
+  runtimeState: RuntimeTargetState;
+  lease?: Record<string, unknown> | null;
+  activeIncident?: unknown;
 }
 
 export interface ScriptCodecStatusResult {
@@ -608,6 +622,7 @@ export interface RunResult<T = unknown> {
   error?: Record<string, unknown> | null;
   recovery: RunRecoveryDescriptor;
   artifactPath?: string;
+  artifactError?: Record<string, unknown>;
   test?: {
     passed: boolean;
     [key: string]: unknown;
@@ -723,7 +738,8 @@ export class ComToolTargetSession {
   ): Promise<OperationResult<T>>;
   capabilities(
     options?: SessionExecuteOptions
-  ): Promise<OperationResult<CapabilityDescriptor[]>>;
+  ): Promise<OperationResult<TargetCapabilitiesResult>>;
+  searchOperations(query?: OperationSearchQuery, options?: SessionExecuteOptions): Promise<OperationResult<TargetOperationSearchResult>>;
   scriptCodecStatus(
     options?: SessionExecuteOptions
   ): Promise<OperationResult<ScriptCodecStatusResult>>;

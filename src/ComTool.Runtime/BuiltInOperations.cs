@@ -144,6 +144,12 @@ public static class BuiltInOperations
             MutationResolution: MutationResolutionMode.Fixed),
 
         new OperationDefinition(
+            OperationSearch.TargetOperationName,
+            MutationClass.ReadOnly,
+            RequiresTarget: true,
+            Scope: OperationExecutionScope.Runtime),
+
+        new OperationDefinition(
             "core.target.capabilities",
             MutationClass.ReadOnly,
             RequiresTarget: true,

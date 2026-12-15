@@ -242,6 +242,10 @@ export class ComToolTargetSession {
     );
   }
 
+  async searchOperations(query = {}, options = {}) {
+    return this.execute('core.target.operations.search', query, options);
+  }
+
   async scriptCodecStatus(options = {}) {
     return this.execute(
       'script.codec.status',

@@ -9,17 +9,30 @@ namespace ComTool.Runtime;
 public static partial class OperationSearch
 {
     public const string OperationName = "core.operations.search";
+    public const string TargetOperationName = "core.target.operations.search";
     public const int MaxLimit = 32;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly Lazy<Entry[]> Index = new(BuildIndex);
 
-    public static OperationResult Execute(OperationRequest request)
+    public static OperationResult Execute(OperationRequest request,
+        TargetRef? target = null, IReadOnlyList<CapabilityDescriptor>? capabilities = null)
     {
         try
         {
             var query = Parse(request.Input);
+            if ((target is null) != (capabilities is null) ||
+                (request.Operation == TargetOperationName) != (target is not null))
+                throw new ArgumentException("Target search requires an exact target and capability snapshot.");
+            // Intersection, never a union: unsupported or incompatible advertisements
+            // cannot expand the runtime's authoritative operation catalog.
+            var advertised = capabilities?.Where(c => c.Supported &&
+                    (c.Host is null || string.Equals(c.Host, target!.Host, StringComparison.Ordinal)))
+                .Select(c => (c.Name, c.Version, c.MutationClass)).ToHashSet();
             var terms = Tokenize(query.Query);
             var matches = Index.Value
+                .Where(e => advertised is null || (e.Definition.Scope == OperationExecutionScope.Host &&
+                    (e.Definition.Host is null || e.Definition.Host == target!.Host) &&
+                    advertised.Contains((e.Definition.Name, e.Definition.Version, e.Definition.MutationClass))))
                 .Where(e => query.Host is null || string.Equals(e.Definition.Host, query.Host, StringComparison.OrdinalIgnoreCase))
                 .Where(e => query.Scope is null || e.Scope == query.Scope)
                 .Where(e => query.RequiresLease is null || e.Definition.RequiresLease == query.RequiresLease)
@@ -53,7 +66,8 @@ public static partial class OperationSearch
                 limit = query.Limit,
                 nextOffset = query.Offset + page.Length < matches.Length
                     ? (int?)(query.Offset + page.Length) : null,
-                catalogOnly = true,
+                catalogOnly = target is null,
+                target,
                 operations = page
             }, Json);
             return new OperationResult

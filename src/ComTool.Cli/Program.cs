@@ -247,10 +247,18 @@ internal static class Program
             input["requiresLease"] = false;
         }
 
-        return RunRuntimeOperation(OperationSearch.OperationName,
-            requestedTargetId: null, requiresTarget: false,
+        var targetId = ParseTarget(args);
+        var leaseId = ParseOption(args, "--lease");
+        if (HasFlag(args, "--target") && string.IsNullOrWhiteSpace(targetId))
+            throw new ArgumentException("--target requires an exact target id.");
+        if (targetId is null && leaseId is not null)
+            throw new ArgumentException("--lease requires --target for operation search.");
+        return RunRuntimeOperation(
+            targetId is null ? OperationSearch.OperationName : OperationSearch.TargetOperationName,
+            requestedTargetId: targetId, requestedHost: ParseOption(args, "--host"),
+            requiresTarget: targetId is not null,
             input: JsonSerializer.SerializeToElement(input, JsonOptions),
-            pipeName: ParseOption(args, "--pipe"));
+            leaseId: leaseId, pipeName: ParseOption(args, "--pipe"));
     }
 
     private static int RunAdobeProbe(string[] args)
@@ -1251,7 +1259,7 @@ internal static class Program
             {
                 "health [--pipe <name>]",
                 "agent-guide [--content]",
-                "operations-search [--query <text>] [--host <host>] [--scope <runtime|host>] [--read-only] [--requires-lease | --no-lease] [--limit <1-32>] [--offset <n>] [--pipe <name>]",
+                "operations-search [--query <text>] [--host <host>] [--scope <runtime|host>] [--read-only] [--requires-lease | --no-lease] [--limit <1-32>] [--offset <n>] [--target <id> [--lease <id>]] [--pipe <name>]",
                 "probe [--host <adobe-host>] [--detected-only] [--pipe <name>]",
                 "incidents [--pipe <name>]",
                 "artifact-describe --artifact-id <id> [--pipe <name>]",
