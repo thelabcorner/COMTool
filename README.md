@@ -319,6 +319,7 @@ Core runtime operations include:
 - `core.runtime.health`
 - `core.operations.list`
 - `core.operation.describe`
+- `core.operations.search` - bounded ranked catalog discovery with safety filters and pagination.
 - `core.operation.examples`
 - `core.adobe.probe`
 - `core.artifact.describe`

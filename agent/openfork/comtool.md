@@ -17,7 +17,7 @@ Follow the emitted canonical COMTool skill/contract for this task:
 $ARGUMENTS
 
 Unless the request is purely explanatory, establish live state with COMTool
-health, the dynamic Adobe probe, the operation catalog, exact target discovery,
+health, the dynamic Adobe probe, bounded operation search, exact target discovery,
 and target capabilities before host work.
 
 Use the least-powerful advertised operation that completes the task. Obey
@@ -28,4 +28,5 @@ If the host is `probe_only`, report the supported boundary instead of
 pretending another host has Illustrator parity.
 
 Verify requested postconditions and clean up owned leases/sessions/private
-runtimes before reporting completion.
+runtimes only when safe; preserve the exact recovery identity and lease after
+ambiguous mutations.

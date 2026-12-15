@@ -83,6 +83,31 @@ export interface OperationDescriptor {
   };
 }
 
+export interface OperationSearchQuery {
+  query?: string;
+  host?: string;
+  scope?: 'runtime' | 'host';
+  readOnly?: boolean;
+  requiresLease?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface OperationSearchHit extends OperationDescriptor {
+  summary: string | null;
+  exampleCount: number;
+}
+
+export interface OperationSearchResult {
+  total: number;
+  count: number;
+  offset: number;
+  limit: number;
+  nextOffset: number | null;
+  catalogOnly: true;
+  operations: OperationSearchHit[];
+}
+
 export interface ScriptCodecStatusResult {
   codec: 'eson' | string;
   optional: boolean;
@@ -877,6 +902,7 @@ export class ComToolRunner {
   readonly client: ComToolClient;
   close(): Promise<void>;
   listOperations(): Promise<OperationDescriptor[]>;
+  searchOperations(query?: OperationSearchQuery, options?: RequestWaitOptions & { id?: string }): Promise<OperationSearchResult>;
   describeOperation(name: string): Promise<OperationDescriptor>;
   operationExamples(
     query?: OperationExamplesQuery,

@@ -23,6 +23,12 @@ public static class BuiltInOperations
             Scope: OperationExecutionScope.Runtime),
 
         new OperationDefinition(
+            OperationSearch.OperationName,
+            MutationClass.ReadOnly,
+            RequiresTarget: false,
+            Scope: OperationExecutionScope.Runtime),
+
+        new OperationDefinition(
             "core.operation.describe",
             MutationClass.ReadOnly,
             RequiresTarget: false,

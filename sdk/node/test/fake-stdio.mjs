@@ -79,6 +79,18 @@ for await (const line of rl) {
       ]);
       break;
 
+    case 'core.operations.search':
+      response = success(request, {
+        total: 1, count: 1, offset: 0, limit: request.input?.limit ?? 8,
+        nextOffset: null, catalogOnly: true,
+        operations: [{
+          ...operationDescriptor('script.eval', true, true, 'host', 'illustrator', 'unknown', 'declared_or_unknown'),
+          summary: 'Evaluate ExtendScript.', exampleCount: 1
+        }]
+      });
+      if (request.input?.query === 'malformed') response.result.value.count = 99;
+      break;
+
     case 'core.operation.describe': {
       const name = request.input?.name;
       const known = {

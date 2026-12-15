@@ -848,6 +848,12 @@ public sealed partial class RuntimeSupervisor : IAsyncDisposable
                     clock.Elapsed.TotalMilliseconds);
             }
 
+            case OperationSearch.OperationName:
+                return OperationSearch.Execute(request) with
+                {
+                    Timing = new OperationTiming(TotalMs: clock.Elapsed.TotalMilliseconds)
+                };
+
             case "core.operation.describe":
             {
                 if (request.Input.ValueKind != JsonValueKind.Object ||

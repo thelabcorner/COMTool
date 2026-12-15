@@ -1199,3 +1199,14 @@ test('target session typed COM mutations use exact operation and bound lease', a
   await assert.rejects(session.comCall('Save', [], { policy: { leaseId: 'wrong' } }), /conflicts/);
   assert.equal(sent.length, 2);
 });
+test('operation search discovers compact catalog pages and rejects malformed metadata', async () => {
+  const runner = new ComToolRunner({ client: createClient() });
+  try {
+    const page = await runner.searchOperations({ query: 'script eval', limit: 4 });
+    assert.equal(page.catalogOnly, true);
+    assert.equal(page.limit, 4);
+    assert.equal(page.operations[0].name, 'script.eval');
+    assert.equal(page.operations[0].requiresLease, true);
+    await assert.rejects(runner.searchOperations({ query: 'malformed' }), /malformed operation search/);
+  } finally { await runner.close(); }
+});

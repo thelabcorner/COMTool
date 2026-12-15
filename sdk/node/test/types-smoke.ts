@@ -60,6 +60,8 @@ async function exercise(client: ComToolClient, target: TargetDescriptor) {
   const runner = new ComToolRunner({ client });
   const operations = await runner.listOperations();
   operations[0]?.requiresLease;
+  const matches = await runner.searchOperations({ query: 'document save', limit: 4 });
+  matches.operations[0]?.requiresLease;
   const operation = await runner.describeOperation('script.eval');
   operation.mutationResolution;
   operation.policyLimits?.retryBudgetMs.default;

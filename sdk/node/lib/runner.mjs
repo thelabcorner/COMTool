@@ -106,6 +106,33 @@ export class ComToolRunner {
     return operations;
   }
 
+  async searchOperations(query = {}, {
+    id = createRequestId('operation-search'), signal, responseTimeoutMs
+  } = {}) {
+    const result = await this.#client.execute(
+      'core.operations.search', query, { id, signal, responseTimeoutMs }
+    );
+    this.#requireOk(result, 'operation_search_failed');
+    const page = unwrapProtocolValue(result.result);
+    if (page?.catalogOnly !== true || !Array.isArray(page.operations) ||
+        page.count !== page.operations.length ||
+        !Number.isSafeInteger(page.total) || page.total < page.count ||
+        !Number.isSafeInteger(page.offset) || page.offset < 0 ||
+        !Number.isSafeInteger(page.limit) || page.limit < 1 || page.limit > 32 ||
+        page.count > page.limit ||
+        page.count !== Math.max(0, Math.min(page.limit, page.total - page.offset)) ||
+        page.nextOffset !== (page.offset + page.count < page.total
+          ? page.offset + page.count : null) ||
+        page.operations.some(item => typeof item?.name !== 'string' ||
+          typeof item.requiresLease !== 'boolean' || typeof item.requiresTarget !== 'boolean' ||
+          typeof item.mutationClass !== 'string' || typeof item.mutationResolution !== 'string')) {
+      throw new RunnerControlError(
+        'operation_search_invalid', 'Runtime returned malformed operation search metadata.', result
+      );
+    }
+    return page;
+  }
+
   async describeOperation(name) {
     if (typeof name !== 'string' || name.trim().length === 0) {
       throw new TypeError('name must be a non-empty operation name.');

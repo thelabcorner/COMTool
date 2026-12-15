@@ -49,15 +49,23 @@ A detected Adobe application is not automatically controllable by COMTool.
 
 ## Discover instead of memorizing
 
+Find relevant operations without loading the complete catalog:
+
+```powershell
+ComTool.Cli.exe operations-search --query "document save" --host illustrator --limit 8
+```
+
 Use the live catalog and target:
 
 ```text
-core.operations.list
+core.operations.search
 core.operation.describe
 core.operation.examples
 core.targets.list
 core.target.capabilities
 ```
+
+Search is catalog-only, not proof of live host support. Follow `nextOffset` only when more results are useful. Use `core.operations.list` for an exhaustive listing.
 
 Use `knowledge.*` operations for Illustrator COM signatures, enums, and
 navigation rather than guessing.

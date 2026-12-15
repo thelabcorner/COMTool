@@ -388,6 +388,14 @@ public static class OperationExamplesRegistry
             ["discovery", "catalog"]),
 
         Example(
+            "catalog-search",
+            OperationSearch.OperationName,
+            "Search for relevant operations",
+            "Find a bounded page of matching operations and their target, lease and mutation metadata.",
+            """{"query":"document save","limit":8}""",
+            ["discovery", "catalog", "search"]),
+
+        Example(
             "catalog-describe",
             "core.operation.describe",
             "Describe one registered operation",

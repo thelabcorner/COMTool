@@ -261,6 +261,24 @@ public sealed class RuntimeStateLayoutTests : IDisposable
     }
 
     [Fact]
+    public async Task RuntimeSearchIsRoutedWithoutHostDiscovery()
+    {
+        await using var runtime = new RuntimeSupervisor(
+            ["illustrator"],
+            new WorkerBrokerOptions { WorkerExecutablePath = Path.Combine(_root, "unused-worker.exe") },
+            _root);
+        using var input = JsonDocument.Parse("""{"query":"script.eval","limit":1}""");
+        var result = await runtime.ExecuteAsync(new OperationRequest
+        {
+            ProtocolVersion = ProtocolVersion.Current, Id = "search-runtime",
+            Operation = "core.operations.search", Input = input.RootElement.Clone()
+        });
+        Assert.True(result.Ok, result.Error?.Message);
+        Assert.Equal("script.eval", result.Result!.Value!.Value.GetProperty("operations")[0].GetProperty("name").GetString());
+        Assert.NotNull(result.Timing);
+    }
+
+    [Fact]
     public async Task RuntimeOperationDescribeRejectsUnknownNameWithoutHostDiscovery()
     {
         await using var runtime = new RuntimeSupervisor(
