@@ -7,6 +7,7 @@ import { StringDecoder } from 'node:string_decoder';
 export const PROTOCOL_VERSION = 1;
 const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_UNSETTLED_REQUESTS = 4096;
+const MAX_STDERR_LINE_CHARS = 16 * 1024;
 
 export class ComToolTransportError extends Error {
   constructor(kind, message, {
@@ -81,11 +82,12 @@ export class ComToolClient extends EventEmitter {
   // Timed-out/aborted submitted IDs remain reserved until their response is
   // drained or this child generation is retired. Never match a late reply to
   // a different invocation with the same ID.
-  #abandoned = new Set();
+  #abandoned = new Map();
   #stdoutDecoder = new StringDecoder('utf8');
   #stderrDecoder = new StringDecoder('utf8');
   #stdoutBuffer = '';
   #stderrBuffer = '';
+  #stderrDiscarding = false;
 
   constructor({
     cliPath,
@@ -371,7 +373,7 @@ export class ComToolClient extends EventEmitter {
       const stopWaiting = (kind, message) => {
         if (this.#pending.get(request.id) !== pending) return;
         this.#pending.delete(request.id);
-        if (pending.submitted) this.#abandoned.add(request.id);
+        if (pending.submitted) this.#abandoned.set(request.id, pending.operation);
         pending.reject(new ComToolTransportError(
           kind,
           message,
@@ -411,6 +413,9 @@ export class ComToolClient extends EventEmitter {
       }
 
       const child = this.#child;
+      // A write invocation can transfer bytes before surfacing an error. Once
+      // it is attempted, neither a callback nor a thrown error proves non-delivery.
+      pending.submitted = true;
       try {
         child.stdin.write(frame, 'utf8', error => {
           // A delayed callback from a retired child must not affect its successor.
@@ -421,23 +426,12 @@ export class ComToolClient extends EventEmitter {
             { classification: 'transport_ambiguous', submitted: true, cause: error }
           ));
         });
-        // Once write returns, bytes may have reached the proxy/runtime.
-        pending.submitted = true;
       } catch (error) {
-        if (this.#pending.get(request.id) === pending) {
-          this.#pending.delete(request.id);
-          pending.reject(new ComToolTransportError(
-            'transport_write_failed',
-            `COM Tool request could not be submitted: ${error.message}`,
-            {
-              classification: 'transport_not_sent',
-              submitted: false,
-              requestId: request.id,
-              operation: request.operation,
-              cause: error
-            }
-          ));
-        }
+        this.#fault(new ComToolTransportError(
+          'transport_write_failed',
+          `COM Tool transport write failed: ${error.message}`,
+          { classification: 'transport_ambiguous', submitted: true, cause: error }
+        ));
         return;
       }
       this.#emitEvent('request.submitted', {
@@ -520,6 +514,7 @@ export class ComToolClient extends EventEmitter {
       this.#stderrDecoder = new StringDecoder('utf8');
       this.#stdoutBuffer = '';
       this.#stderrBuffer = '';
+      this.#stderrDiscarding = false;
 
       try {
         await this.start();
@@ -700,6 +695,18 @@ export class ComToolClient extends EventEmitter {
 
     const pending = this.#pending.get(id);
     if (!pending) {
+      const abandonedOperation = this.#abandoned.get(id);
+      if (abandonedOperation !== undefined &&
+          (response.protocolVersion !== PROTOCOL_VERSION ||
+           response.operation !== abandonedOperation ||
+           typeof response.ok !== 'boolean')) {
+        this.#fault(new ComToolTransportError(
+          'transport_response_mismatch',
+          'COM Tool stdio returned mismatched metadata for an abandoned request.',
+          { classification: 'transport_ambiguous', submitted: true, details: { id } }
+        ));
+        return;
+      }
       this.#abandoned.delete(id);
       this.#emitEvent('response.orphaned', {
         id,
@@ -730,15 +737,32 @@ export class ComToolClient extends EventEmitter {
   }
 
   #onStderr(chunk) {
-    this.#stderrBuffer += this.#stderrDecoder.write(chunk);
-    while (true) {
-      const newline = this.#stderrBuffer.indexOf('\n');
-      if (newline < 0) break;
-      const line = this.#stderrBuffer.slice(0, newline).replace(/\r$/, '');
-      this.#stderrBuffer = this.#stderrBuffer.slice(newline + 1);
-      if (line.length > 0) {
-        this.#emitEvent('transport.stderr', { message: line });
+    const decoded = this.#stderrDecoder.write(chunk);
+    let start = 0;
+    while (start < decoded.length) {
+      const newline = decoded.indexOf('\n', start);
+      const end = newline < 0 ? decoded.length : newline;
+      if (!this.#stderrDiscarding) {
+        const available = MAX_STDERR_LINE_CHARS - this.#stderrBuffer.length;
+        const length = end - start;
+        this.#stderrBuffer += decoded.slice(start, start + Math.min(available, length));
+        if (length > available) {
+          this.#emitEvent('transport.stderr', {
+            message: this.#stderrBuffer,
+            truncated: true
+          });
+          this.#stderrBuffer = '';
+          this.#stderrDiscarding = true;
+        }
       }
+      if (newline < 0) break;
+      if (!this.#stderrDiscarding) {
+        const line = this.#stderrBuffer.replace(/\r$/, '');
+        if (line.length > 0) this.#emitEvent('transport.stderr', { message: line });
+      }
+      this.#stderrBuffer = '';
+      this.#stderrDiscarding = false;
+      start = newline + 1;
     }
   }
 
@@ -822,11 +846,17 @@ export class ComToolClient extends EventEmitter {
   }
 
   #emitEvent(event, fields = {}) {
-    this.emit('event', {
-      timestamp: new Date().toISOString(),
-      event,
-      ...fields
-    });
+    const diagnostic = { timestamp: new Date().toISOString(), event, ...fields };
+    // Diagnostic observers are not part of the request state machine.
+    // A thrown observer must not change a submitted mutation into a rejected
+    // Promise, interrupt response parsing, or block transport startup.
+    for (const listener of this.rawListeners('event')) {
+      try {
+        Reflect.apply(listener, this, [diagnostic]);
+      } catch {
+        // A caller-owned observer cannot veto protocol progress.
+      }
+    }
   }
 }
 

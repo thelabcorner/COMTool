@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { ComToolClient, unwrapProtocolValue } from '../lib/client.mjs';
@@ -57,6 +58,115 @@ test('same-ID response with wrong operation is ambiguous, not successful', async
     await assert.rejects(client.execute('delay.echo', {}, {responseTimeoutMs: 2000}),
       error => error.kind === 'transport_response_mismatch' &&
         error.classification === 'transport_ambiguous' && error.submitted);
+  } finally {
+    await client.close();
+  }
+});
+
+test('stdio stream errors fail closed and permit only next-request recovery', async () => {
+  let child;
+  const client = new ComToolClient({
+    transportCommand: { command: process.execPath, args: [fake] },
+    spawnImpl: (...args) => (child = spawn(...args))
+  });
+  try {
+    await client.start();
+    const submitted = new Promise(resolve => {
+      client.on('event', event => {
+        if (event.event === 'request.submitted' && event.id === 'broken-stdin') resolve();
+      });
+    });
+    const pending = client.execute('delay.echo',
+      { value: 'old', delayMs: 500 }, { id: 'broken-stdin' });
+    const rejection = assert.rejects(pending, error =>
+      error.kind === 'transport_process_error' &&
+      error.classification === 'transport_ambiguous' && error.submitted);
+    await submitted;
+    child.stdin.emit('error', new Error('synthetic EPIPE'));
+    await rejection;
+    const result = await client.execute('delay.echo', { value: 'fresh' });
+    assert.equal(unwrapProtocolValue(result.result).value, 'fresh');
+  } finally {
+    await client.close();
+  }
+});
+
+test('delayed write callback from old child cannot fault replacement request', async () => {
+  let firstCallback;
+  let spawnCount = 0;
+  const client = new ComToolClient({
+    transportCommand: { command: process.execPath, args: [fake] },
+    spawnImpl: (...args) => {
+      const child = spawn(...args);
+      if (++spawnCount === 1) {
+        const original = child.stdin.write.bind(child.stdin);
+        child.stdin.write = (frame, encoding, callback) => {
+          firstCallback = callback;
+          return original(frame, encoding);
+        };
+      }
+      return child;
+    }
+  });
+  try {
+    await assert.rejects(client.execute('crash.after-read', {}, { id: 'reused' }),
+      error => error.kind === 'transport_exited' && error.submitted);
+    const submitted = new Promise(resolve => {
+      client.on('event', event => {
+        if (event.event === 'request.submitted' && event.id === 'reused') resolve();
+      });
+    });
+    const next = client.execute('delay.echo', { value: 'new', delayMs: 100 }, { id: 'reused' });
+    await submitted;
+    firstCallback(new Error('late callback'));
+    assert.equal(unwrapProtocolValue((await next).result).value, 'new');
+    assert.equal(spawnCount, 2);
+  } finally {
+    await client.close();
+  }
+});
+
+test('diagnostic observers cannot corrupt request settlement', async () => {
+  const client = createClient();
+  const observed = [];
+  client.on('event', () => { throw new Error('observer failure'); });
+  client.on('event', event => observed.push(event.event));
+  try {
+    const result = await client.execute('delay.echo', { value: 'ok' }, { responseTimeoutMs: 2000 });
+    assert.equal(unwrapProtocolValue(result.result).value, 'ok');
+    assert.ok(observed.includes('transport.started'));
+    assert.ok(observed.includes('request.submitted'));
+    assert.ok(observed.includes('response.received'));
+  } finally {
+    await client.close();
+  }
+});
+
+test('oversized stderr line is truncated and subsequent diagnostics survive', async () => {
+  const client = createClient(['-e', `
+    const rl = require('node:readline').createInterface({input: process.stdin});
+    rl.on('line', line => {
+      const request = JSON.parse(line);
+      process.stderr.write('x'.repeat(100000) + '\\nnext-diagnostic\\n');
+      process.stdout.write(JSON.stringify({protocolVersion: 1, id: request.id,
+        operation: request.operation, ok: true}) + '\\n');
+    });
+  `]);
+  const diagnostics = [];
+  const observedNext = new Promise(resolve => {
+    client.on('event', event => {
+      if (event.event !== 'transport.stderr') return;
+      diagnostics.push(event);
+      if (event.message === 'next-diagnostic') resolve();
+    });
+  });
+  try {
+    await client.execute('core.test', {}, { responseTimeoutMs: 2000 });
+    await observedNext;
+    assert.equal(diagnostics.length, 2);
+    assert.equal(diagnostics[0].truncated, true);
+    assert.equal(diagnostics[0].message.length, 16 * 1024);
+    assert.equal(diagnostics[1].message, 'next-diagnostic');
   } finally {
     await client.close();
   }
