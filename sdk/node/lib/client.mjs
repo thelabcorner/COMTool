@@ -6,6 +6,7 @@ import { StringDecoder } from 'node:string_decoder';
 
 export const PROTOCOL_VERSION = 1;
 const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_UNSETTLED_REQUESTS = 4096;
 
 export class ComToolTransportError extends Error {
   constructor(kind, message, {
@@ -77,6 +78,10 @@ export class ComToolClient extends EventEmitter {
   #closing = false;
   #faulted = false;
   #pending = new Map();
+  // Timed-out/aborted submitted IDs remain reserved until their response is
+  // drained or this child generation is retired. Never match a late reply to
+  // a different invocation with the same ID.
+  #abandoned = new Set();
   #stdoutDecoder = new StringDecoder('utf8');
   #stderrDecoder = new StringDecoder('utf8');
   #stdoutBuffer = '';
@@ -135,14 +140,10 @@ export class ComToolClient extends EventEmitter {
   }
 
   get started() {
-    return this.#child !== null && !this.#faulted;
+    return this.#child !== null && !this.#faulted && !this.#closing;
   }
 
   async start() {
-    if (this.#startPromise) {
-      return this.#startPromise;
-    }
-
     if (this.#closing) {
       throw new ComToolTransportError(
         'client_closed',
@@ -150,6 +151,8 @@ export class ComToolClient extends EventEmitter {
         { classification: 'transport_not_started' }
       );
     }
+
+    if (this.#startPromise) return this.#startPromise;
 
     this.#startPromise = new Promise((resolveStart, rejectStart) => {
       let child;
@@ -185,6 +188,11 @@ export class ComToolClient extends EventEmitter {
       child.on('exit', (code, signal) =>
         this.#onExit(child, code, signal));
       child.on('error', error => this.#onChildError(child, error));
+      // ChildProcess errors do not cover the three independent stdio streams.
+      // In particular EPIPE on stdin must never become an uncaught exception.
+      for (const stream of [child.stdin, child.stdout, child.stderr]) {
+        stream.on('error', error => this.#onChildError(child, error));
+      }
 
       child.once('spawn', () => {
         this.#emitEvent('transport.started', {
@@ -286,9 +294,29 @@ export class ComToolClient extends EventEmitter {
 
     await this.#ensureTransportAvailable(request);
 
+    if (this.#closing || this.#faulted || !this.#child?.stdin?.writable) {
+      throw this.#transportUnavailable(request);
+    }
+
+    if (this.#abandoned.has(request.id)) {
+      throw new ComToolTransportError(
+        'request_id_unsettled',
+        `Request '${request.id}' has an unobserved response on this transport; reconcile it instead of reusing its ID.`,
+        { classification: 'transport_not_sent', submitted: false, requestId: request.id, operation: request.operation }
+      );
+    }
+
     if (this.#pending.has(request.id)) {
       throw new Error(
         `A request with id '${request.id}' is already in flight on this client.`
+      );
+    }
+
+    if (this.#pending.size + this.#abandoned.size >= MAX_UNSETTLED_REQUESTS) {
+      throw new ComToolTransportError(
+        'transport_request_limit',
+        'COM Tool transport has reached its unsettled request limit.',
+        { classification: 'transport_not_sent', submitted: false, requestId: request.id, operation: request.operation }
       );
     }
 
@@ -343,6 +371,7 @@ export class ComToolClient extends EventEmitter {
       const stopWaiting = (kind, message) => {
         if (this.#pending.get(request.id) !== pending) return;
         this.#pending.delete(request.id);
+        if (pending.submitted) this.#abandoned.add(request.id);
         pending.reject(new ComToolTransportError(
           kind,
           message,
@@ -381,50 +410,46 @@ export class ComToolClient extends EventEmitter {
         responseTimer.unref?.();
       }
 
+      const child = this.#child;
       try {
-        this.#child.stdin.write(frame, 'utf8', error => {
-          if (!error) return;
-          this.#rejectPending(
-            request.id,
-            new ComToolTransportError(
-              'transport_write_failed',
-              `COM Tool transport write failed after submission: ${error.message}`,
-              {
-                classification: 'transport_ambiguous',
-                submitted: true,
-                requestId: request.id,
-                operation: request.operation,
-                cause: error
-              }
-            )
-          );
+        child.stdin.write(frame, 'utf8', error => {
+          // A delayed callback from a retired child must not affect its successor.
+          if (!error || child !== this.#child) return;
+          this.#fault(new ComToolTransportError(
+            'transport_write_failed',
+            `COM Tool transport write failed: ${error.message}`,
+            { classification: 'transport_ambiguous', submitted: true, cause: error }
+          ));
         });
-        // From this point onward bytes may have reached the proxy/runtime.
-        // Any lost response is therefore conservatively ambiguous.
+        // Once write returns, bytes may have reached the proxy/runtime.
         pending.submitted = true;
-        this.#emitEvent('request.submitted', {
-          id: request.id,
-          operation: request.operation,
-          targetId: request.target?.id ?? null
-        });
       } catch (error) {
-        this.#pending.delete(request.id);
-        rejectRequest(new ComToolTransportError(
-          'transport_write_failed',
-          `COM Tool request could not be submitted: ${error.message}`,
-          {
-            classification: 'transport_not_sent',
-            submitted: false,
-            requestId: request.id,
-            operation: request.operation,
-            cause: error
-          }
-        ));
+        if (this.#pending.get(request.id) === pending) {
+          this.#pending.delete(request.id);
+          pending.reject(new ComToolTransportError(
+            'transport_write_failed',
+            `COM Tool request could not be submitted: ${error.message}`,
+            {
+              classification: 'transport_not_sent',
+              submitted: false,
+              requestId: request.id,
+              operation: request.operation,
+              cause: error
+            }
+          ));
+        }
+        return;
       }
+      this.#emitEvent('request.submitted', {
+        id: request.id,
+        operation: request.operation,
+        targetId: request.target?.id ?? null
+      });
     });
   }
 
   async #ensureTransportAvailable(request) {
+    if (this.#closing) throw this.#transportUnavailable(request);
     if (this.#faulted || (this.#child && !this.#child.stdin?.writable)) {
       if (!this.#selfHeal) {
         throw this.#transportUnavailable(request);
@@ -489,6 +514,7 @@ export class ComToolClient extends EventEmitter {
         this.#child = null;
       }
       this.#startPromise = null;
+      this.#abandoned.clear();
       this.#faulted = false;
       this.#stdoutDecoder = new StringDecoder('utf8');
       this.#stderrDecoder = new StringDecoder('utf8');
@@ -674,6 +700,7 @@ export class ComToolClient extends EventEmitter {
 
     const pending = this.#pending.get(id);
     if (!pending) {
+      this.#abandoned.delete(id);
       this.#emitEvent('response.orphaned', {
         id,
         operation: response?.operation ?? null
@@ -681,7 +708,18 @@ export class ComToolClient extends EventEmitter {
       return;
     }
 
+    if (response.protocolVersion !== PROTOCOL_VERSION ||
+        response.operation !== pending.operation || typeof response.ok !== 'boolean') {
+      this.#fault(new ComToolTransportError(
+        'transport_response_mismatch',
+        'COM Tool stdio returned a response with mismatched protocol or operation metadata.',
+        { classification: 'transport_ambiguous', submitted: true, details: { id } }
+      ));
+      return;
+    }
+
     this.#pending.delete(id);
+    pending.resolve(response);
     this.#emitEvent('response.received', {
       id,
       operation: response?.operation ?? pending.operation,
@@ -689,7 +727,6 @@ export class ComToolClient extends EventEmitter {
       status: response?.status ?? null,
       execution: response?.error?.execution ?? null
     });
-    pending.resolve(response);
   }
 
   #onStderr(chunk) {
@@ -782,13 +819,6 @@ export class ComToolClient extends EventEmitter {
         }
       ));
     }
-  }
-
-  #rejectPending(id, error) {
-    const pending = this.#pending.get(id);
-    if (!pending) return;
-    this.#pending.delete(id);
-    pending.reject(error);
   }
 
   #emitEvent(event, fields = {}) {
