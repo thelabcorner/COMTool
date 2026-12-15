@@ -1,8 +1,8 @@
 {
   "repo": "COMTool",
   "title": "COMTool v2",
-  "subtitle": "One execution authority.",
-  "description": "A single mechanical authorization rotor mediates serialized commands between two execution flanges.",
+  "subtitle": "Programmatic control of Adobe applications.",
+  "description": "A client sends a command through a COM automation boundary to an Illustrator-inspired artboard. The host changes selected Bezier geometry and returns a response; a second invocation restores the original artwork.",
   "versions": {
     "sieve": "15ce4ab6d9b5021e63f156a1c1683f36158a179f",
     "phasor": "00c45d604b15c9178000f2b9d264e4b5a2deba2d"
@@ -13,78 +13,43 @@
     1200,
     400
   ],
-  "duration": 10000,
+  "duration": 12000,
   "fps": 16,
-  "svgSha256": "aa93a6f216b19f1ad5285ae328fbc8df575407fc2ae95e1ab0f6dc789bf3dc3e",
-  "stillSha256": "83a264af91e9d4c37655c89cd294a9f46673275a6156c6da7bafcfbce3550fee",
+  "svgSha256": "27ba9ae4056f91dbe30f383e2ca40e88bb1a8ace880adb93dafa3e2205be6eea",
+  "stillSha256": "229d89b4928d25c73d6f4ad69bfd1696e1b8e303b718cc8b4e783182849908ee",
   "sieveReport": {
-    "strategy": "dyadic",
+    "strategy": "hybrid",
     "objective": "playback",
-    "width": 216,
-    "height": 156,
-    "columns": 216,
-    "rows": 156,
-    "cells": 33696,
-    "intervals": 160,
-    "sampleCount": 5425056,
-    "durationMs": 10000,
+    "width": 204,
+    "height": 204,
+    "columns": 204,
+    "rows": 204,
+    "cells": 41616,
+    "intervals": 192,
+    "sampleCount": 8031888,
+    "durationMs": 12000,
     "fps": 16,
-    "bytes": 814768,
-    "staticCells": 31776,
-    "dynamicCells": 1920,
-    "changedCells": 17364,
+    "bytes": 619778,
+    "staticCells": 37484,
+    "dynamicCells": 4132,
+    "changedCells": 8792,
     "loopSeamCells": 0,
-    "cohorts": 1554,
-    "tracks": 318,
-    "paths": 319,
-    "geometryCopies": 23353,
-    "selectionScore": 2117296,
+    "cohorts": 0,
+    "tracks": 207,
+    "paths": 208,
+    "geometryCopies": 14552,
+    "selectionScore": 1467650,
     "candidateBytes": {
-      "frames": 2324222,
-      "cohorts": 706095,
-      "intervals": 919334,
-      "dyadic": 814768,
-      "hybrid": 814768
+      "hybrid": 619778
     },
     "candidateMetrics": {
-      "frames": {
-        "bytes": 2324222,
-        "tracks": 1,
-        "paths": 2,
-        "geometryCopies": 81378,
-        "score": 9300984,
-        "peakVisibleTracks": 1
-      },
-      "cohorts": {
-        "bytes": 706095,
-        "tracks": 1554,
-        "paths": 1555,
-        "geometryCopies": 1920,
-        "score": 7071279
-      },
-      "intervals": {
-        "bytes": 919334,
-        "tracks": 2537,
-        "paths": 2538,
-        "geometryCopies": 9047,
-        "score": 11310886,
-        "peakVisibleTracks": 262
-      },
-      "dyadic": {
-        "bytes": 814768,
-        "tracks": 318,
-        "paths": 319,
-        "geometryCopies": 23353,
-        "score": 2117296,
-        "peakVisibleTracks": 8
-      },
       "hybrid": {
-        "bytes": 814768,
-        "tracks": 318,
-        "paths": 319,
-        "geometryCopies": 23353,
-        "score": 2117296,
-        "peakVisibleTracks": 8
+        "bytes": 619778,
+        "tracks": 207,
+        "paths": 208,
+        "geometryCopies": 14552,
+        "score": 1467650,
+        "peakVisibleTracks": 27
       }
     },
     "skippedCandidates": [],
@@ -92,5 +57,123 @@
     "frameError": "zero at sampled grid states",
     "continuousError": "not certified"
   },
-  "phasorReport": null
+  "phasorReport": {
+    "status": "exact",
+    "guarantee": "structural-under-preconditions-not-browser-certified",
+    "effects": [
+      {
+        "target": "request-packet",
+        "property": "cx",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "request-packet",
+        "property": "cy",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "request-packet",
+        "property": "opacity",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "invoke-packet",
+        "property": "cx",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "invoke-packet",
+        "property": "cy",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "invoke-packet",
+        "property": "opacity",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "response-packet",
+        "property": "cx",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "response-packet",
+        "property": "cy",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "response-packet",
+        "property": "opacity",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "dispatch-flash",
+        "property": "opacity",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "command-active",
+        "property": "opacity",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "response-ok",
+        "property": "opacity",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "response-progress",
+        "property": "opacity",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      }
+    ],
+    "bytes": 4173
+  },
+  "design": {
+    "revision": 2,
+    "metaphor": "COM invocation / host-side Bezier mutation / response",
+    "conceptualNotProtocolTrace": true,
+    "artboardGeometry": "eight cubic segments with matched sampled handles",
+    "timeline": {
+      "request": [
+        0.02,
+        0.19
+      ],
+      "hostMutation": [
+        0.19,
+        0.38
+      ],
+      "response": [
+        0.39,
+        0.49
+      ],
+      "secondCallOffset": 0.5
+    }
+  }
 }

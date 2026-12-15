@@ -2,7 +2,7 @@
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme-hero/hero-still.svg">
-  <img src="assets/readme-hero/hero.svg" alt="COMTool v2. One execution authority. A single mechanical authorization rotor mediates serialized commands between two execution flanges." width="100%">
+  <img src="assets/readme-hero/hero.svg" alt="COMTool v2. Programmatic control of Adobe applications. A client sends a command through a COM automation boundary to an Illustrator-inspired artboard. The host changes selected Bezier geometry and returns a response; a second invocation restores the original artwork." width="100%">
 </picture>
 
 COMTool

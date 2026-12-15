@@ -1,7 +1,7 @@
 {
   "repo": "COMTool",
-  "svgSha256": "aa93a6f216b19f1ad5285ae328fbc8df575407fc2ae95e1ab0f6dc789bf3dc3e",
-  "stillSha256": "83a264af91e9d4c37655c89cd294a9f46673275a6156c6da7bafcfbce3550fee",
+  "svgSha256": "27ba9ae4056f91dbe30f383e2ca40e88bb1a8ace880adb93dafa3e2205be6eea",
+  "stillSha256": "229d89b4928d25c73d6f4ad69bfd1696e1b8e303b718cc8b4e783182849908ee",
   "browser": "Chromium 159.0.8154.59",
   "viewport": [
     600,
@@ -18,14 +18,20 @@
       },
       {
         "x": 49,
-        "w": 205.72781372070312,
+        "w": 373.31317138671875,
         "y": 231,
         "h": 22
       }
     ],
     "sampledFrames": 4,
     "distinctFrames": 4,
-    "pixelIdenticalLoopSeam": true,
+    "pixelIdenticalLoopSeam": false,
+    "nativeStateSeam": true,
+    "loopSeamRasterDelta": {
+      "identical": false,
+      "changedPixels": 2,
+      "maxChannelDelta": 1
+    },
     "reducedMotion": true,
     "standaloneImagePlayback": true,
     "reducedMotionPictureSource": true,
