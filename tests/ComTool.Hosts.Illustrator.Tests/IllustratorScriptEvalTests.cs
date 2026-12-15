@@ -452,6 +452,27 @@ public sealed class IllustratorScriptEvalTests
         Assert.Equal(3, outcome.Error?.SourceLine);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("""{"ok":true,"ok":false,"result":1}""")]
+    [InlineData("""{"ok":true,"result":null,"result":1}""")]
+    [InlineData("""{"ok":true,"result":42,"resultPresent":false}""")]
+    public void ContradictoryEnvelopeIsAmbiguous(string raw)
+    {
+        var error = Assert.Throws<HostAdapterException>(() =>
+            IllustratorScriptEval.ParseEnvelope(raw, new ScriptWrapper("ignored", 1, 1)));
+        Assert.Equal("script_transport_invalid", error.Kind);
+        Assert.Equal(ExecutionState.Ambiguous, error.Execution);
+        Assert.False(error.Retryable);
+    }
+
+    [Fact]
+    public void DuplicateScriptInputIsRejected()
+    {
+        using var input = JsonDocument.Parse("""{"kind":"expression","source":"1","source":"2"}""");
+        Assert.Throws<ArgumentException>(() => IllustratorScriptEval.ParseRequest(input.RootElement));
+    }
+
     [Fact]
     public void InvalidTransportEnvelopeIsAmbiguous()
     {

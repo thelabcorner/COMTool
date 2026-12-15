@@ -61,8 +61,11 @@ internal static class IllustratorScriptEval
             "resultMode"
         };
 
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var property in input.EnumerateObject())
         {
+            if (!seen.Add(property.Name))
+                throw new ArgumentException($"Duplicate script.eval input field '{property.Name}'.");
             if (!allowed.Contains(property.Name))
                 throw new ArgumentException(
                     $"Unknown script.eval input field '{property.Name}'.");
@@ -232,7 +235,8 @@ internal static class IllustratorScriptEval
                 ex.Retryable,
                 ExecutionState.NotStarted,
                 ex.HResultCode,
-                ex);
+                ex,
+                ex.Evidence);
         }
 
         if (!string.Equals(
@@ -504,6 +508,11 @@ internal static class IllustratorScriptEval
         string raw,
         ScriptWrapper wrapper)
     {
+        if (string.IsNullOrWhiteSpace(raw))
+            throw new HostAdapterException("script_transport_invalid",
+                "Illustrator returned an empty script transport envelope.",
+                retryable: false, ExecutionState.Ambiguous);
+
         JsonDocument document;
         try
         {
@@ -532,6 +541,15 @@ internal static class IllustratorScriptEval
                     "Illustrator returned a malformed script transport envelope.",
                     retryable: false,
                     ExecutionState.Ambiguous);
+            }
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var property in root.EnumerateObject())
+            {
+                if (!seen.Add(property.Name))
+                    throw new HostAdapterException("script_transport_invalid",
+                        "Illustrator returned duplicate script envelope fields.",
+                        retryable: false, ExecutionState.Ambiguous);
             }
 
             if (ok.GetBoolean())
@@ -563,6 +581,11 @@ internal static class IllustratorScriptEval
 
                     resultPresent = resultPresentElement.GetBoolean();
                 }
+
+                if (!resultPresent && result.ValueKind != JsonValueKind.Null)
+                    throw new HostAdapterException("script_transport_invalid",
+                        "Script envelope reported no result but contained a non-null value.",
+                        retryable: false, ExecutionState.Ambiguous);
 
                 return new ScriptEvalOutcome(
                     true,

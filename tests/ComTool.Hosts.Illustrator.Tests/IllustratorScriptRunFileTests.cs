@@ -31,6 +31,7 @@ public sealed class IllustratorScriptRunFileTests : IDisposable
                      """{"path":"C:\\probe.jsx","expectedSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","args":{"x":1}}""",
                      """{"path":"C:\\probe.jsx","expectedSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","effects":"read_only"}""",
                      """{"path":"C:\\probe.jsx","expectedSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","resultMode":"implicit"}""",
+                     """{"path":"C:\\probe.jsx","expectedSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","resultMode":"capture","resultMode":"discard"}""",
                      """{"path":"C:\\probe.jsx","expectedSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","unexpected":true}"""
                  })
         {
