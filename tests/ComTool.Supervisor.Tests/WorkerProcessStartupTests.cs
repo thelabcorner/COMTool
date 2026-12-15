@@ -7,7 +7,68 @@ namespace ComTool.Supervisor.Tests;
 public sealed class WorkerProcessStartupTests
 {
     [Fact]
-    public async Task ChildExitFailsBeforeConnectTimeoutAndCarriesDiagnostic()
+    public async Task LargeStderrCannotDeadlockStartupAndIsBounded()
+    {
+        var commandProcessor = "powershell.exe";
+        await using var pipe = new NamedPipeServerStream(
+            $"comtool-v2-startup-test-{Guid.NewGuid():N}", PipeDirection.InOut,
+            1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        using var process = Process.Start(new ProcessStartInfo
+        {
+            FileName = commandProcessor,
+            UseShellExecute = false,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            ArgumentList = { "-NoProfile", "-NonInteractive", "-Command",
+                "[Console]::Error.Write(\u0027START-DIAGNOSTIC\u0027 + (\u0027x\u0027 * 262144)); exit 9" }
+        })!;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var error = await Assert.ThrowsAsync<WorkerExitedBeforeHandshakeException>(
+                () => WorkerProcessStartup.WaitForConnectionOrExitAsync(pipe, process, timeout.Token));
+            Assert.Equal(9, error.ExitCode);
+            Assert.StartsWith("START-DIAGNOSTIC", error.Diagnostic);
+            Assert.EndsWith("[truncated]", error.Diagnostic);
+            Assert.InRange(error.Diagnostic!.Length, 1, 4110);
+        }
+        finally
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+        }
+    }
+    [Fact]
+    public async Task ConnectedWorkerCanWriteLargeStderrWithoutBlocking()
+    {
+        var name = $"comtool-v2-startup-test-{Guid.NewGuid():N}";
+        await using var pipe = new NamedPipeServerStream(
+            name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        using var process = Process.Start(new ProcessStartInfo
+        {
+            FileName = "powershell.exe",
+            UseShellExecute = false,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+            ArgumentList = { "-NoProfile", "-NonInteractive", "-Command",
+                $"$p = [IO.Pipes.NamedPipeClientStream]::new('.', '{name}', [IO.Pipes.PipeDirection]::InOut); " +
+                "$p.Connect(5000); [Console]::Error.Write('x' * 262144); $p.ReadByte() | Out-Null; $p.Dispose(); exit 0" }
+        })!;
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await WorkerProcessStartup.WaitForConnectionOrExitAsync(pipe, process, timeout.Token);
+            await pipe.WriteAsync(new byte[] { 1 }, timeout.Token);
+            await process.WaitForExitAsync(timeout.Token);
+            Assert.Equal(0, process.ExitCode);
+        }
+        finally
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            WorkerProcessStartup.CloseDiagnostics(process);
+        }
+    }
+
+    [Fact]    public async Task ChildExitFailsBeforeConnectTimeoutAndCarriesDiagnostic()
     {
         var commandProcessor =
             Environment.GetEnvironmentVariable("ComSpec");

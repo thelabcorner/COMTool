@@ -440,8 +440,11 @@ public sealed class RuntimeStateLayoutTests : IDisposable
 
     private static string ResolveTestWorkerExecutable()
     {
+        var configuration = new DirectoryInfo(AppContext.BaseDirectory).Parent?.Name ?? "Debug";
         var candidates = new[]
         {
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+                "src", "ComTool.Worker", "bin", configuration, "net10.0-windows", "ComTool.Worker.exe")),
             Path.GetFullPath(
                 Path.Combine(
                     AppContext.BaseDirectory,

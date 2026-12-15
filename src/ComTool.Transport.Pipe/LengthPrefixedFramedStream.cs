@@ -19,6 +19,7 @@ public sealed class LengthPrefixedFramedStream : IAsyncDisposable
     private readonly byte[] _writeHeader = new byte[sizeof(int)];
     private int _readInProgress;
     private int _disposed;
+    private int _faulted;
 
     public LengthPrefixedFramedStream(
         Stream stream,
@@ -45,7 +46,7 @@ public sealed class LengthPrefixedFramedStream : IAsyncDisposable
 
     public void Write(ReadOnlySpan<byte> payload)
     {
-        ThrowIfDisposed();
+        ThrowIfUnavailable();
 
         if (payload.Length is <= 0 || payload.Length > _maxFrameBytes)
         {
@@ -56,13 +57,21 @@ public sealed class LengthPrefixedFramedStream : IAsyncDisposable
         _writeGate.Wait();
         try
         {
-            ThrowIfDisposed();
+            ThrowIfUnavailable();
             BinaryPrimitives.WriteInt32LittleEndian(
                 _writeHeader,
                 payload.Length);
 
-            _stream.Write(_writeHeader);
-            _stream.Write(payload);
+            try
+            {
+                _stream.Write(_writeHeader);
+                _stream.Write(payload);
+            }
+            catch
+            {
+                Volatile.Write(ref _faulted, 1);
+                throw;
+            }
 
             // Do not Flush. See WriteAsync: pipe-drain semantics can deadlock
             // request/response RPC.
@@ -75,7 +84,7 @@ public sealed class LengthPrefixedFramedStream : IAsyncDisposable
 
     public FrameLease Read()
     {
-        ThrowIfDisposed();
+        ThrowIfUnavailable();
 
         if (Interlocked.Exchange(ref _readInProgress, 1) != 0)
             throw new InvalidOperationException(
@@ -83,6 +92,7 @@ public sealed class LengthPrefixedFramedStream : IAsyncDisposable
 
         try
         {
+            ThrowIfUnavailable();
             _stream.ReadExactly(_readHeader);
 
             var length = BinaryPrimitives.ReadInt32LittleEndian(_readHeader);
@@ -104,6 +114,11 @@ public sealed class LengthPrefixedFramedStream : IAsyncDisposable
                 throw;
             }
         }
+        catch
+        {
+            Volatile.Write(ref _faulted, 1);
+            throw;
+        }
         finally
         {
             Volatile.Write(ref _readInProgress, 0);
@@ -114,7 +129,7 @@ public sealed class LengthPrefixedFramedStream : IAsyncDisposable
         ReadOnlyMemory<byte> payload,
         CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
+        ThrowIfUnavailable();
 
         if (payload.Length is <= 0 || payload.Length > _maxFrameBytes)
         {
@@ -125,18 +140,22 @@ public sealed class LengthPrefixedFramedStream : IAsyncDisposable
         await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            ThrowIfDisposed();
+            ThrowIfUnavailable();
+            cancellationToken.ThrowIfCancellationRequested();
             BinaryPrimitives.WriteInt32LittleEndian(
                 _writeHeader,
                 payload.Length);
 
-            await _stream
-                .WriteAsync(_writeHeader, cancellationToken)
-                .ConfigureAwait(false);
-
-            await _stream
-                .WriteAsync(payload, cancellationToken)
-                .ConfigureAwait(false);
+            try
+            {
+                await _stream.WriteAsync(_writeHeader, cancellationToken).ConfigureAwait(false);
+                await _stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                Volatile.Write(ref _faulted, 1);
+                throw;
+            }
 
             // Intentionally do NOT call Flush/FlushAsync here. On Windows named
             // pipes, flushing maps to pipe-drain semantics and can block until
@@ -152,14 +171,16 @@ public sealed class LengthPrefixedFramedStream : IAsyncDisposable
     public async ValueTask<FrameLease> ReadAsync(
         CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
+        ThrowIfUnavailable();
 
+        cancellationToken.ThrowIfCancellationRequested();
         if (Interlocked.Exchange(ref _readInProgress, 1) != 0)
             throw new InvalidOperationException(
                 "Concurrent reads on one framed stream are not supported.");
 
         try
         {
+            ThrowIfUnavailable();
             await _stream
                 .ReadExactlyAsync(_readHeader, cancellationToken)
                 .ConfigureAwait(false);
@@ -188,6 +209,11 @@ public sealed class LengthPrefixedFramedStream : IAsyncDisposable
                 throw;
             }
         }
+        catch
+        {
+            Volatile.Write(ref _faulted, 1);
+            throw;
+        }
         finally
         {
             Volatile.Write(ref _readInProgress, 0);
@@ -206,11 +232,13 @@ public sealed class LengthPrefixedFramedStream : IAsyncDisposable
             await _stream.DisposeAsync().ConfigureAwait(false);
     }
 
-    private void ThrowIfDisposed()
+    private void ThrowIfUnavailable()
     {
         ObjectDisposedException.ThrowIf(
             Volatile.Read(ref _disposed) != 0,
             this);
+        if (Volatile.Read(ref _faulted) != 0)
+            throw new IOException("Framed stream is unusable after an interrupted or invalid frame.");
     }
 }
 
