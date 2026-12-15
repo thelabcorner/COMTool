@@ -29,6 +29,12 @@ logical workflow workers does not create multiple safe Illustrator interpreters;
 it creates contention, ordering ambiguity, and misleading cancellation/recovery
 semantics.
 
+## Durable cancellation boundary
+
+The workflow store admits each step under the same durable lock used by cancellation. A cancellation recorded before admission prevents dispatch; after admission it stops subsequent steps, not the current COM call. An interrupted admitted step has an unknown outcome until runtime evidence establishes otherwise. Failure to persist a dispatched step's result is not proof of non-execution.
+
+Use `core.workflow.get` with `{"jobId":"...","view":"summary"}` for bounded progress polling. The default full view remains available for individual step results and recovery evidence.
+
 ## What may run concurrently
 
 Concurrency is useful when it does not enter the same target's Adobe execution

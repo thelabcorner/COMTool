@@ -1442,3 +1442,54 @@ test('runner retains recovery lease when runtime omits execution certificate', a
     assert.equal(run.recovery.available, true);
   } finally { await runner.close(); }
 });
+test('workflow runner keeps caller job identity, explicit revisions and compact observation', async () => {
+  const calls = [];
+  let revision = 0;
+  const runner = new ComToolRunner({ client: {
+    execute: async (operation, input, options) => {
+      calls.push({ operation, input, options });
+      return { ok: true, result: { kind: 'object', value: {
+        view: 'summary', jobId: input.jobId ?? options.id,
+        revision: revision++, status: revision >= 3 ? 'completed' : 'running'
+      } } };
+    }
+  } });
+  await runner.submitWorkflow('job-1', { onError: 'stop', targetLease: false, steps: [
+    { id: 'health', operation: 'core.runtime.health', input: null }
+  ] });
+  assert.equal(calls[0].options.id, 'job-1');
+  const observed = await runner.waitForWorkflow('job-1', { pollIntervalMs: 50, timeoutMs: 1000 });
+  assert.equal(observed.outcome, 'settled');
+  assert.equal(observed.snapshot.status, 'completed');
+  assert.equal(calls[1].input.view, 'summary');
+  await runner.cancelWorkflow('job-1', 3);
+  await runner.resumeWorkflow('job-1', 4);
+  assert.deepEqual(calls.slice(-2).map(x => x.input.expectedRevision), [3, 4]);
+  await assert.rejects(runner.cancelWorkflow('job-1', -1), /expectedRevision/);
+  await assert.rejects(runner.submitWorkflow('', {}), /jobId/);
+});
+
+test('workflow wait timeout does not cancel or resume the durable job', async () => {
+  const calls = [];
+  const runner = new ComToolRunner({ client: {
+    execute: async (operation, input) => {
+      calls.push(operation);
+      return { ok: true, result: { kind: 'object', value: {
+        view: 'summary', jobId: input.jobId, revision: 0, status: 'running'
+      } } };
+    }
+  } });
+  const result = await runner.waitForWorkflow('job-2', { timeoutMs: 80, pollIntervalMs: 50 });
+  assert.equal(result.outcome, 'timeout');
+  assert.equal(result.snapshot.status, 'running');
+  assert.ok(calls.every(x => x === 'core.workflow.get'));
+});
+
+test('workflow observation rejects stale revision and refuses silent identity substitution', async () => {
+  const runner = new ComToolRunner({ client: {
+    execute: async () => ({ ok: true, result: { kind: 'object', value: {
+      view: 'summary', jobId: 'wrong-job', revision: 0, status: 'completed'
+    } } })
+  } });
+  await assert.rejects(runner.waitForWorkflow('expected-job'), /valid monotonic summary/);
+});

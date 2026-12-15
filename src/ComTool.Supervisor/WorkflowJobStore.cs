@@ -184,6 +184,24 @@ internal sealed class WorkflowJobStore
         });
     }
 
+    // The admission checkpoint and cancellation check share the durable job lock.
+    // A successful checkpoint is the observation boundary, not proof of host execution.
+    internal WorkflowJobRecord? AdmitStep(string jobId, int index)
+    {
+        return Update(jobId, current =>
+        {
+            if (IsTerminal(current.Status) || current.Status != "running" ||
+                current.CancellationRequested || current.CurrentStepIndex != index ||
+                index < 0 || index >= current.Steps.Count ||
+                current.Steps[index].Status is not ("pending" or "running"))
+                return current;
+
+            var steps = current.Steps.ToArray();
+            steps[index] = steps[index] with { Status = "running" };
+            return current with { Steps = steps };
+        });
+    }
+
     public WorkflowJobRecord? Update(
         string jobId,
         Func<WorkflowJobRecord, WorkflowJobRecord> update)
@@ -316,7 +334,8 @@ internal sealed class WorkflowJobStore
 
             _ = Update(
                 candidate.JobId,
-                current => current.Status is "queued" or "running"
+                current => (current.Status is "queued" or "running") &&
+                           !IsOwnerAlive(current)
                     ? current with
                     {
                         Status = "interrupted",

@@ -499,6 +499,49 @@ export interface RequestWaitOptions {
   responseTimeoutMs?: number;
 }
 
+export type WorkflowStatus = 'queued' | 'running' | 'interrupted' | 'completed' |
+  'completed_with_errors' | 'failed' | 'reconciliation_required' | 'cancelled';
+
+export interface WorkflowDefinition {
+  onError: 'stop' | 'continue';
+  targetLease?: boolean;
+  steps: Array<{
+    id: string;
+    operation: string;
+    input: unknown;
+    preconditions?: unknown[] | null;
+    postconditions?: unknown[] | null;
+  }>;
+}
+
+export interface WorkflowSummary {
+  view: 'summary';
+  jobId: string;
+  target?: TargetRef | null;
+  status: WorkflowStatus;
+  currentStepIndex: number;
+  stepCount: number;
+  revision: number;
+  cancellationRequested: boolean;
+  createdAt: string;
+  updatedAt: string;
+  errorKind?: string | null;
+  stepCounts: Record<string, number>;
+  currentStep?: {
+    id: string;
+    requestId: string;
+    operation: string;
+    status: string;
+    errorKind?: string | null;
+    execution?: ExecutionState | null;
+  } | null;
+}
+
+export type WorkflowWaitResult =
+  | { outcome: 'settled'; jobId: string; snapshot: WorkflowSummary }
+  | { outcome: 'timeout'; jobId: string; snapshot: WorkflowSummary | null }
+  | { outcome: 'observation_failed'; jobId: string; snapshot: WorkflowSummary | null; operation: OperationResult };
+
 export interface RuntimeOperationOptions extends RequestWaitOptions {
   id?: string;
 }
@@ -925,6 +968,13 @@ export class ComToolRunner {
     query?: OperationExamplesQuery,
     options?: RuntimeOperationOptions
   ): Promise<OperationExamplesResult | undefined>;
+  submitWorkflow(jobId: string, definition: WorkflowDefinition,
+    options?: RequestWaitOptions & { target?: TargetRef }): Promise<OperationResult>;
+  getWorkflow(jobId: string, options?: RuntimeOperationOptions & { view?: 'summary' }): Promise<OperationResult<WorkflowSummary>>;
+  getWorkflow(jobId: string, options: RuntimeOperationOptions & { view: 'full' }): Promise<OperationResult>;
+  cancelWorkflow(jobId: string, expectedRevision: number, options?: RuntimeOperationOptions): Promise<OperationResult>;
+  resumeWorkflow(jobId: string, expectedRevision: number, options?: RuntimeOperationOptions): Promise<OperationResult>;
+  waitForWorkflow(jobId: string, options?: RequestWaitOptions & { timeoutMs?: number; pollIntervalMs?: number }): Promise<WorkflowWaitResult>;
   knowledgeDescribe(
     options?: RuntimeOperationOptions
   ): Promise<KnowledgeDescribeResult | undefined>;

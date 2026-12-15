@@ -184,7 +184,7 @@ public sealed partial class RuntimeSupervisor
         OperationRequest request,
         Stopwatch clock)
     {
-        if (!TryReadWorkflowJobId(request.Input, out var jobId, out var error))
+        if (!TryReadWorkflowJobId(request.Input, out var jobId, out var summary, out var error))
         {
             return Failure(
                 request,
@@ -215,9 +215,8 @@ public sealed partial class RuntimeSupervisor
             return Success(
                 request,
                 ProtocolValue.From(
-                    JsonSerializer.SerializeToElement(
-                        record,
-                        RuntimePayloadJson)),
+                    summary ? ProjectWorkflowSummary(record) :
+                        JsonSerializer.SerializeToElement(record, RuntimePayloadJson)),
                 TargetState.Known,
                 clock.Elapsed.TotalMilliseconds);
         }
@@ -274,6 +273,12 @@ public sealed partial class RuntimeSupervisor
                             "workflow_job_terminal",
                             $"Workflow job '{jobId}' is already terminal with status '{current.Status}'.");
                     }
+
+                    if (current.Status == "interrupted" &&
+                        current.Steps.Any(step => step.Status == "running"))
+                        return FailWorkflow(current with { CancellationRequested = true },
+                            "workflow_interrupted_step_unknown",
+                            "Cancellation cannot establish the outcome of a previously admitted step.");
 
                     return current.Status is "queued" or "interrupted"
                         ? current with
@@ -454,12 +459,7 @@ public sealed partial class RuntimeSupervisor
                         {
                             _ = _workflowJobStore.Update(
                                 jobId,
-                                current => current with
-                                {
-                                    Status = "failed",
-                                    ErrorKind = "workflow_runner_failure",
-                                    ErrorMessage = ex.Message
-                                });
+                                current => FailWorkflow(current, "workflow_runner_failure", ex.Message));
                         }
                         catch (WorkflowJobStoreException)
                         {
@@ -487,15 +487,19 @@ public sealed partial class RuntimeSupervisor
 
         try
         {
+            if (IsTerminalWorkflowStatus(job.Status)) return;
             if (job.CancellationRequested)
             {
                 _ = _workflowJobStore.Update(
                     jobId,
-                    current => current with
-                    {
-                        Status = "cancelled",
-                        Steps = MarkPendingStepsSkipped(current.Steps)
-                    });
+                    current => current.Steps.Any(step => step.Status == "running")
+                        ? FailWorkflow(current, "workflow_interrupted_step_unknown",
+                            "Cancellation cannot establish the outcome of a previously admitted step.")
+                        : current with
+                        {
+                            Status = "cancelled",
+                            Steps = MarkPendingStepsSkipped(current.Steps)
+                        });
                 return;
             }
 
@@ -531,15 +535,21 @@ public sealed partial class RuntimeSupervisor
                           "workflow_job_not_found",
                           $"Workflow job '{jobId}' disappeared during execution.");
 
+                if (IsTerminalWorkflowStatus(job.Status))
+                    return;
+
                 if (job.CancellationRequested)
                 {
                     _ = _workflowJobStore.Update(
                         jobId,
-                        current => current with
-                        {
-                            Status = "cancelled",
-                            Steps = MarkPendingStepsSkipped(current.Steps)
-                        });
+                        current => current.Steps.Any(step => step.Status == "running")
+                            ? FailWorkflow(current, "workflow_interrupted_step_unknown",
+                                "Cancellation cannot establish the outcome of a previously admitted step.")
+                            : current with
+                            {
+                                Status = "cancelled",
+                                Steps = MarkPendingStepsSkipped(current.Steps)
+                            });
                     return;
                 }
 
@@ -585,12 +595,18 @@ public sealed partial class RuntimeSupervisor
                     continue;
                 }
 
-                _ = _workflowJobStore.Update(
-                    jobId,
-                    current => ReplaceWorkflowStep(
-                        current with { Status = "running" },
-                        index,
-                        current.Steps[index] with { Status = "running" }));
+                var admitted = _workflowJobStore.AdmitStep(jobId, index)
+                    ?? throw new WorkflowJobStoreException(
+                        "workflow_job_not_found", $"Workflow job '{jobId}' disappeared before admission.");
+                if (IsTerminalWorkflowStatus(admitted.Status))
+                    return;
+                if (admitted.CancellationRequested)
+                    continue;
+                if (admitted.Status != "running" || admitted.CurrentStepIndex != index ||
+                    admitted.Steps[index].Status != "running")
+                    throw new WorkflowJobStateException("workflow_step_admission_conflict",
+                        "The durable step changed before dispatch.");
+                step = admitted.Steps[index];
 
                 var operationRequest = new OperationRequest
                 {
@@ -652,30 +668,24 @@ public sealed partial class RuntimeSupervisor
                     };
                 }
 
-                var ambiguous =
-                    result.TargetState == TargetState.ReconciliationRequired ||
-                    result.Error?.Execution is
-                        ExecutionState.Started or
-                        ExecutionState.Ambiguous;
-                var stepStatus = result.Ok
-                    ? "completed"
-                    : ambiguous
-                        ? "ambiguous"
-                        : "failed";
+                var ambiguous = IsWorkflowResultAmbiguous(result);
+                var stepStatus = ambiguous ? "ambiguous" : result.Ok ? "completed" : "failed";
 
                 job = _workflowJobStore.Update(
                           jobId,
                           current =>
                           {
-                              var nextIndex = result.Ok ||
-                                              (!ambiguous && current.OnError == "continue")
+                              var nextIndex = !ambiguous &&
+                                              (result.Ok || current.OnError == "continue")
                                   ? index + 1
                                   : index;
                               var nextStatus = ambiguous
                                   ? "reconciliation_required"
                                   : !result.Ok && current.OnError == "stop"
                                       ? "failed"
-                                      : nextIndex >= current.Steps.Count
+                                      : current.CancellationRequested && nextIndex < current.Steps.Count
+                                          ? "cancelled"
+                                          : nextIndex >= current.Steps.Count
                                           ? current.Steps.Any(
                                               candidate =>
                                                   candidate.Status == "failed") ||
@@ -694,7 +704,7 @@ public sealed partial class RuntimeSupervisor
                                   ErrorMessage = result.Ok
                                       ? null
                                       : result.Error?.Message,
-                                  Steps = ambiguous ||
+                                  Steps = ambiguous || nextStatus == "cancelled" ||
                                           (!result.Ok && current.OnError == "stop")
                                       ? MarkPendingStepsSkipped(current.Steps)
                                       : current.Steps
@@ -713,8 +723,7 @@ public sealed partial class RuntimeSupervisor
                               "workflow_job_not_found",
                               $"Workflow job '{jobId}' disappeared after a step.");
 
-                if (ambiguous ||
-                    (!result.Ok && job.OnError == "stop"))
+                if (IsTerminalWorkflowStatus(job.Status))
                     return;
             }
         }
@@ -725,16 +734,13 @@ public sealed partial class RuntimeSupervisor
             {
                 _ = _workflowJobStore.Update(
                     jobId,
-                    state => state with
-                    {
-                        Status = "failed",
-                        ErrorKind = ex is TargetLeaseException leaseException
+                    state => FailWorkflow(state,
+                        ex is TargetLeaseException leaseException
                             ? leaseException.Kind
                             : ex is WorkflowJobStateException workflowException
                                 ? workflowException.Kind
                                 : "workflow_execution_failure",
-                        ErrorMessage = ex.Message
-                    });
+                        ex.Message));
             }
         }
         finally
@@ -756,6 +762,32 @@ public sealed partial class RuntimeSupervisor
             }
         }
     }
+
+    internal static WorkflowJobRecord FailWorkflow(WorkflowJobRecord state, string kind, string message)
+    {
+        if (IsTerminalWorkflowStatus(state.Status)) return state;
+        var index = state.CurrentStepIndex;
+        var active = index >= 0 && index < state.Steps.Count &&
+                     state.Steps[index].Status == "running";
+        var next = state with
+        {
+            Status = active ? "reconciliation_required" : "failed",
+            ErrorKind = kind,
+            ErrorMessage = message,
+            Steps = MarkPendingStepsSkipped(state.Steps)
+        };
+        return active ? ReplaceWorkflowStep(next, index,
+            state.Steps[index] with { Status = "ambiguous" }) : next;
+    }
+
+    internal static bool IsWorkflowResultAmbiguous(OperationResult result) =>
+        result.TargetState == TargetState.ReconciliationRequired ||
+        result.Status == OperationStatus.ReconciliationRequired ||
+        result.Error?.Execution is ExecutionState.Started or ExecutionState.Ambiguous ||
+        (result.Ok
+            ? result.Status != OperationStatus.Completed || result.Error is not null
+            : result.Status == OperationStatus.Completed ||
+              result.Error?.Execution is not (ExecutionState.NotStarted or ExecutionState.Completed));
 
     private static WorkflowJobRecord ReplaceWorkflowStep(
         WorkflowJobRecord job,
@@ -871,7 +903,7 @@ public sealed partial class RuntimeSupervisor
 
         foreach (var step in workflow.Steps)
         {
-            if (string.IsNullOrWhiteSpace(step.Id) || step.Id.Length > 128)
+            if (step is null || string.IsNullOrWhiteSpace(step.Id) || step.Id.Length > 128)
             {
                 error = "Each workflow step requires a non-empty id of at most 128 characters.";
                 return false;
@@ -1021,22 +1053,58 @@ public sealed partial class RuntimeSupervisor
         }
     }
 
-    private static string WorkflowStepRequestId(
+    internal static string WorkflowStepRequestId(
         string jobId,
         string stepId)
     {
-        var material = jobId + "\n" + stepId;
+        // Preserve historical IDs for ordinary inputs. Length framing for IDs
+        // containing separators prevents (job, step) tuple collisions.
+        var material = jobId.Contains('\n') || stepId.Contains('\n')
+            ? "\0" + JsonSerializer.Serialize(new[] { jobId, stepId })
+            : jobId + "\n" + stepId;
         var digest = SHA256.HashData(Encoding.UTF8.GetBytes(material));
         return "wf-" + Convert.ToHexString(digest.AsSpan(0, 32))
             .ToLowerInvariant();
     }
 
+    internal static JsonElement ProjectWorkflowSummary(WorkflowJobRecord record) =>
+        JsonSerializer.SerializeToElement(new
+        {
+            view = "summary",
+            record.JobId,
+            record.Target,
+            record.Status,
+            record.CurrentStepIndex,
+            stepCount = record.Steps.Count,
+            record.Revision,
+            record.CancellationRequested,
+            record.CreatedAt,
+            record.UpdatedAt,
+            record.ErrorKind,
+            stepCounts = record.Steps.GroupBy(step => step.Status)
+                .ToDictionary(group => group.Key, group => group.Count(), StringComparer.Ordinal),
+            currentStep = record.CurrentStepIndex >= 0 && record.CurrentStepIndex < record.Steps.Count
+                ? ProjectWorkflowStep(record.Steps[record.CurrentStepIndex]) : null
+        }, RuntimePayloadJson);
+
+    private static object ProjectWorkflowStep(WorkflowJobStep step) => new
+    {
+        step.Definition.Id,
+        step.Definition.RequestId,
+        step.Definition.Operation,
+        step.Status,
+        errorKind = step.Result?.Error?.Kind,
+        execution = step.Result?.Error?.Execution
+    };
+
     private static bool TryReadWorkflowJobId(
         JsonElement input,
         out string? jobId,
+        out bool summary,
         out string? error)
     {
         jobId = null;
+        summary = false;
         error = null;
 
         if (input.ValueKind != JsonValueKind.Object ||
@@ -1048,14 +1116,16 @@ public sealed partial class RuntimeSupervisor
 
         foreach (var property in input.EnumerateObject())
         {
-            if (property.Name != "jobId" ||
-                property.Value.ValueKind != JsonValueKind.String)
+            if (property.Name == "jobId" && property.Value.ValueKind == JsonValueKind.String)
+                jobId = property.Value.GetString();
+            else if (property.Name == "view" && property.Value.ValueKind == JsonValueKind.String &&
+                     property.Value.GetString() is "summary" or "full")
+                summary = property.Value.GetString() == "summary";
+            else
             {
                 error = $"Unknown or invalid workflow control field '{property.Name}'.";
                 return false;
             }
-
-            jobId = property.Value.GetString();
         }
 
         if (string.IsNullOrWhiteSpace(jobId) || jobId.Length > 128)

@@ -120,6 +120,25 @@ reassembles in order, and verifies the final SHA-256 before returning the bytes.
 The SDK assembles pages into one preallocated destination buffer and validates canonical base64 plus the pinned SHA-256. This runtime artifact surface is separate from the optional local JSON run-log
 files produced by `writeArtifact()` / `artifactDir`. Local run-log filenames include a digest of the exact request ID to avoid sanitization and case-folding collisions. Use the returned `artifactPath` rather than guessing the filename. A local persistence failure is reported separately as `artifactError`; it never changes the execution classification or justifies replay.
 
+## Durable sequential workflows
+
+Supply a stable, caller-owned job ID before submission; recover a lost submit response by observing that same ID, not by starting another job. The runtime owns the workflow lease independently of any SDK target session.
+
+```js
+const jobId = 'health-check-001';
+const submitted = await runner.submitWorkflow(jobId, {
+  targetLease: false,
+  onError: 'stop',
+  steps: [{ id: 'health', operation: 'core.runtime.health', input: null }]
+});
+if (submitted.ok) {
+  const observed = await runner.waitForWorkflow(jobId, { timeoutMs: 30_000 });
+  console.log(observed.outcome, observed.snapshot?.status);
+}
+```
+
+`getWorkflow(jobId)` defaults to compact status and step counts; use `{ view: 'full' }` for complete evidence (large results may be artifact-backed). `cancelWorkflow` and `resumeWorkflow` require the exact observed revision; neither automatically retries. Polling timeout/abort stops only observation, not the durable job. A settled observation can indicate interrupted, failed, or reconciliation-required state, not just success. Same-target host execution remains sequential.
+
 ## Local CI / real-engine runtime ownership
 
 For local CI and build tools that need the **real Adobe engine**, use `ComToolLocalRuntime`. By default it starts a private RuntimeHost directly in stdio mode with an isolated temporary state root, so the SDK talks to the same RuntimeSupervisor without creating an extra COM implementation or a forgotten machine-wide daemon.

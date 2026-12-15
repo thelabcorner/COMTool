@@ -134,6 +134,8 @@ async function exercise(client: ComToolClient, target: TargetDescriptor) {
 
   const status: OperationResult = await session.status();
   status.ok;
+  const workflow = await runner.waitForWorkflow('job-id');
+  workflow.snapshot?.stepCounts.completed;
   const targetSearch = await session.searchOperations({ query: 'document save' });
   targetSearch.result?.value?.target.id;
   const capabilities = await session.capabilities();

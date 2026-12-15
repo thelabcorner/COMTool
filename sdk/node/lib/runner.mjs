@@ -4,6 +4,7 @@ import { createReadStream } from 'node:fs';
 import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, extname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import {
   ComToolClient,
@@ -24,6 +25,15 @@ const MIN_RETRY_BUDGET_MS = 0;
 const MIN_LEASE_TTL_MS = 1_000;
 const DEFAULT_RECOVERY_GRACE_MS = 120_000;
 const artifactWriteTails = new Map();
+const WORKFLOW_STATUSES = new Set([
+  'queued', 'running', 'interrupted', 'completed', 'completed_with_errors',
+  'failed', 'reconciliation_required', 'cancelled'
+]);
+
+function validateWorkflowId(jobId) {
+  if (typeof jobId !== 'string' || !jobId.trim() || jobId.length > 128)
+    throw new TypeError('jobId must be a non-empty string of at most 128 characters.');
+}
 
 const SCRIPT_EFFECTS = new Set([
   'unknown',
@@ -185,6 +195,81 @@ export class ComToolRunner {
     );
     this.#requireOk(result, 'operation_examples_failed');
     return unwrapProtocolValue(result.result);
+  }
+
+  // Durable workflow identity belongs to the caller; never generate it
+  // implicitly for a submit that may have been accepted before transport loss.
+  async submitWorkflow(jobId, definition, { target, signal, responseTimeoutMs } = {}) {
+    validateWorkflowId(jobId);
+    return this.#client.execute('core.workflow.submit', definition,
+      { id: jobId, target, signal, responseTimeoutMs });
+  }
+
+  async getWorkflow(jobId, {
+    view = 'summary', id = createRequestId('workflow-get'), signal, responseTimeoutMs
+  } = {}) {
+    validateWorkflowId(jobId);
+    if (view !== 'summary' && view !== 'full') throw new TypeError('view must be summary or full.');
+    return this.#client.execute('core.workflow.get', { jobId, view },
+      { id, signal, responseTimeoutMs });
+  }
+
+  async cancelWorkflow(jobId, expectedRevision, options = {}) {
+    return this.#controlWorkflow('cancel', jobId, expectedRevision, options);
+  }
+
+  async resumeWorkflow(jobId, expectedRevision, options = {}) {
+    return this.#controlWorkflow('resume', jobId, expectedRevision, options);
+  }
+
+  async #controlWorkflow(action, jobId, expectedRevision, {
+    id = createRequestId('workflow-' + action), signal, responseTimeoutMs
+  } = {}) {
+    validateWorkflowId(jobId);
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)
+      throw new TypeError('expectedRevision must be a non-negative safe integer.');
+    return this.#client.execute('core.workflow.' + action, { jobId, expectedRevision },
+      { id, signal, responseTimeoutMs });
+  }
+
+  async waitForWorkflow(jobId, {
+    timeoutMs = 60_000, pollIntervalMs = 250, signal, responseTimeoutMs
+  } = {}) {
+    validateWorkflowId(jobId);
+    validateBoundedInteger(timeoutMs, 'timeoutMs', 1, 2_147_483_647);
+    validateBoundedInteger(pollIntervalMs, 'pollIntervalMs', 50, 60_000);
+    if (responseTimeoutMs !== undefined)
+      validateBoundedInteger(responseTimeoutMs, 'responseTimeoutMs', 1, 2_147_483_647);
+    const deadline = performance.now() + timeoutMs;
+    let last = null;
+    let revision = -1;
+    while (true) {
+      signal?.throwIfAborted();
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining <= 0) return { outcome: 'timeout', jobId, snapshot: last };
+      const result = await this.getWorkflow(jobId, {
+        signal, responseTimeoutMs: Math.min(remaining, responseTimeoutMs ?? remaining)
+      }).catch(error => {
+        if (error instanceof ComToolTransportError && error.kind === 'response_wait_timeout' &&
+            performance.now() >= deadline - 1) return null;
+        throw error;
+      });
+      if (result === null) return { outcome: 'timeout', jobId, snapshot: last };
+      if (!result.ok) return { outcome: 'observation_failed', jobId, snapshot: last, operation: result };
+      const snapshot = unwrapProtocolValue(result.result);
+      if (snapshot?.view !== 'summary' || snapshot.jobId !== jobId ||
+          !Number.isSafeInteger(snapshot.revision) || snapshot.revision < revision ||
+          !WORKFLOW_STATUSES.has(snapshot.status)) {
+        throw new RunnerControlError('workflow_summary_invalid',
+          'Workflow observation did not contain a valid monotonic summary.', result);
+      }
+      last = snapshot;
+      revision = snapshot.revision;
+      if (snapshot.status !== 'queued' && snapshot.status !== 'running')
+        return { outcome: 'settled', jobId, snapshot };
+      const wait = Math.min(pollIntervalMs, Math.max(0, deadline - performance.now()));
+      if (wait > 0) await sleep(wait, undefined, { signal });
+    }
   }
 
   async knowledgeDescribe({
