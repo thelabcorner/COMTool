@@ -714,6 +714,7 @@ export class ComToolTargetSession {
   readonly target: TargetDescriptor;
   readonly identity: TargetIdentity | null;
   readonly leaseId: string | null;
+  readonly leaseBusy: boolean;
   bindLease(leaseId: string): this;
   unbindLease(): this;
   refreshTarget(options?: { refresh?: boolean }): Promise<TargetDescriptor>;

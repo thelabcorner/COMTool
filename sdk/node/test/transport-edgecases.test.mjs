@@ -171,3 +171,46 @@ test('oversized stderr line is truncated and subsequent diagnostics survive', as
     await client.close();
   }
 });
+
+test('request wire identity and input are pinned before admission and through late settlement', async () => {
+  const client = createClient();
+  const request = { protocolVersion: 1, id: 'pinned-original', operation: 'delay.echo',
+    input: { value: 'original', delayMs: 40 } };
+  try {
+    const pending = client.request(request, { responseTimeoutMs: 2000 });
+    request.id = 'changed-before-start';
+    request.operation = 'crash.after-read';
+    request.input.value = 'changed';
+    const result = await pending;
+    assert.equal(result.id, 'pinned-original');
+    assert.equal(result.operation, 'delay.echo');
+    assert.equal(unwrapProtocolValue(result.result).value, 'original');
+  } finally { await client.close(); }
+});
+
+test('invalid wire request is rejected without spawning transport', async () => {
+  let spawns = 0;
+  const client = new ComToolClient({
+    transportCommand: { command: process.execPath, args: [fake] },
+    spawnImpl: (...args) => { spawns++; return spawn(...args); }
+  });
+  try {
+    await assert.rejects(client.request({
+      protocolVersion: 1, id: 'custom-json', operation: 'delay.echo',
+      toJSON() { return { protocolVersion: 1, id: 'other', operation: 'crash.after-read' }; }
+    }), TypeError);
+    await assert.rejects(client.execute('delay.echo', { value: 'x'.repeat(1048576) }, { id: 'oversize' }),
+      error => error.kind === 'request_frame_too_large' && error.requestId === 'oversize' && !error.submitted);
+    assert.equal(spawns, 0);
+  } finally { await client.close(); }
+});
+
+test('async diagnostic listeners cannot create an unhandled rejection', async () => {
+  const client = createClient();
+  client.on('event', async () => { throw new Error('async diagnostic failure'); });
+  try {
+    const result = await client.execute('delay.echo', { value: 'ok' });
+    assert.equal(unwrapProtocolValue(result.result).value, 'ok');
+    await new Promise(resolve => setImmediate(resolve));
+  } finally { await client.close(); }
+});

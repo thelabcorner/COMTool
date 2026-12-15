@@ -23,6 +23,7 @@ const MIN_WORKER_WATCHDOG_MS = 100;
 const MIN_RETRY_BUDGET_MS = 0;
 const MIN_LEASE_TTL_MS = 1_000;
 const DEFAULT_RECOVERY_GRACE_MS = 120_000;
+const artifactWriteTails = new Map();
 
 const SCRIPT_EFFECTS = new Set([
   'unknown',
@@ -43,16 +44,21 @@ class RunnerControlError extends Error {
 }
 
 export function classifyOperationResult(result) {
-  if (result?.ok === true && result?.status === 'completed') {
-    return { classification: 'completed', exitCode: 0, ambiguous: false };
-  }
-
   const execution = result?.error?.execution ?? null;
   if (
     execution === 'ambiguous' ||
     result?.status === 'reconciliation_required' ||
     result?.targetState === 'reconciliation_required'
   ) {
+    return { classification: 'ambiguous', exitCode: 2, ambiguous: true };
+  }
+
+  if (result?.ok === true) {
+    return result.status === 'completed' && !result.error
+      ? { classification: 'completed', exitCode: 0, ambiguous: false }
+      : { classification: 'ambiguous', exitCode: 2, ambiguous: true };
+  }
+  if (result?.status === 'completed') {
     return { classification: 'ambiguous', exitCode: 2, ambiguous: true };
   }
 
@@ -64,7 +70,12 @@ export function classifyOperationResult(result) {
     return { classification: 'failed_not_started', exitCode: 1, ambiguous: false };
   }
 
-  return { classification: 'operation_failed', exitCode: 1, ambiguous: false };
+  if (execution === 'completed') {
+    return { classification: 'operation_failed', exitCode: 1, ambiguous: false };
+  }
+  // An absent or unknown execution certificate is not evidence of non-execution.
+  // Callers use this classification to decide whether to retain recovery leases.
+  return { classification: 'ambiguous', exitCode: 2, ambiguous: true };
 }
 
 export class ComToolRunner {
@@ -1373,17 +1384,26 @@ export class ComToolRunner {
     // Digest distinguishes sanitized collisions and Windows case-insensitive names.
     const digest = createHash('sha256').update(requestId).digest('hex');
     const path = join(root, `run-${safeId}-${digest}.json`);
-    const temp = join(root, `.comtool-tmp-${randomUUID()}`);
+    // Windows can reject simultaneous replace operations for the same file.
+    // Serialize only the destination, not unrelated artifact writes.
+    const key = process.platform === 'win32' ? path.toLowerCase() : path;
+    const payload = JSON.stringify(redactForArtifact(value), null, 2) + '\n';
+    const previous = artifactWriteTails.get(key) ?? Promise.resolve();
+    const write = previous.catch(() => {}).then(async () => {
+      const temp = join(root, `.comtool-tmp-${randomUUID()}`);
+      try {
+        await writeFile(temp, payload, { encoding: 'utf8', flag: 'wx' });
+        await rename(temp, path);
+        return path;
+      } finally {
+        await rm(temp, { force: true }).catch(() => {});
+      }
+    });
+    artifactWriteTails.set(key, write);
     try {
-      await writeFile(
-        temp,
-        JSON.stringify(redactForArtifact(value), null, 2) + '\n',
-        { encoding: 'utf8', flag: 'wx' }
-      );
-      await rename(temp, path);
-      return path;
+      return await write;
     } finally {
-      await rm(temp, { force: true }).catch(() => {});
+      if (artifactWriteTails.get(key) === write) artifactWriteTails.delete(key);
     }
   }
 

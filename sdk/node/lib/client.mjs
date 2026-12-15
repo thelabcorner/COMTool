@@ -262,9 +262,14 @@ export class ComToolClient extends EventEmitter {
     signal,
     responseTimeoutMs
   } = {}) {
+    // Own the envelope before the first await; caller changes must not alter
+    // the on-wire identity or the correlation key after admission.
+    if (request == null || typeof request !== 'object' || Array.isArray(request)) {
+      throw new TypeError('request must be a protocol-v1 OperationRequest object.');
+    }
+    request = { ...request };
     if (
-      request == null ||
-      typeof request !== 'object' ||
+      typeof request.toJSON === 'function' ||
       request.protocolVersion !== PROTOCOL_VERSION ||
       typeof request.id !== 'string' ||
       request.id.length === 0 ||
@@ -294,6 +299,26 @@ export class ComToolClient extends EventEmitter {
       );
     }
 
+    const targetId = request.target?.id ?? null;
+    let frame;
+    try {
+      frame = JSON.stringify(request) + '\n';
+    } catch (error) {
+      throw new TypeError(
+        `OperationRequest is not JSON-serializable: ${error.message}`
+      );
+    }
+
+    const frameBytes = Buffer.byteLength(frame);
+    if (frameBytes > 1024 * 1024) {
+      throw new ComToolTransportError(
+        'request_frame_too_large',
+        `OperationRequest frame is ${frameBytes} bytes; V2 stdio accepts at most 1048576 bytes.`,
+        { classification: 'transport_not_sent', submitted: false,
+          requestId: request.id, operation: request.operation }
+      );
+    }
+
     await this.#ensureTransportAvailable(request);
 
     if (this.#closing || this.#faulted || !this.#child?.stdin?.writable) {
@@ -319,24 +344,6 @@ export class ComToolClient extends EventEmitter {
         'transport_request_limit',
         'COM Tool transport has reached its unsettled request limit.',
         { classification: 'transport_not_sent', submitted: false, requestId: request.id, operation: request.operation }
-      );
-    }
-
-    let frame;
-    try {
-      frame = JSON.stringify(request) + '\n';
-    } catch (error) {
-      throw new TypeError(
-        `OperationRequest is not JSON-serializable: ${error.message}`
-      );
-    }
-
-    const frameBytes = Buffer.byteLength(frame);
-    if (frameBytes > 1024 * 1024) {
-      throw new ComToolTransportError(
-        'request_frame_too_large',
-        `OperationRequest frame is ${frameBytes} bytes; V2 stdio accepts at most 1048576 bytes.`,
-        { classification: 'transport_not_sent', submitted: false }
       );
     }
 
@@ -437,7 +444,7 @@ export class ComToolClient extends EventEmitter {
       this.#emitEvent('request.submitted', {
         id: request.id,
         operation: request.operation,
-        targetId: request.target?.id ?? null
+        targetId
       });
     });
   }
@@ -852,7 +859,10 @@ export class ComToolClient extends EventEmitter {
     // Promise, interrupt response parsing, or block transport startup.
     for (const listener of this.rawListeners('event')) {
       try {
-        Reflect.apply(listener, this, [diagnostic]);
+        const returned = Reflect.apply(listener, this, [diagnostic]);
+        if (returned != null && typeof returned.then === 'function') {
+          Promise.resolve(returned).catch(() => {});
+        }
       } catch {
         // A caller-owned observer cannot veto protocol progress.
       }

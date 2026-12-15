@@ -525,6 +525,14 @@ for await (const line of rl) {
 
     case 'script.eval':
       {
+        if (request.input?.source === '/* missing execution certificate */ 42') {
+          response = {
+            protocolVersion: 1, id: request.id, operation: request.operation,
+            ok: false, status: 'failed', targetState: 'known',
+            error: { kind: 'synthetic_failure', message: 'Execution certificate missing.' }
+          };
+          break;
+        }
         const discard = request.input?.resultMode === 'discard';
         const present = !discard && (
           request.input?.kind === 'expression' ||
