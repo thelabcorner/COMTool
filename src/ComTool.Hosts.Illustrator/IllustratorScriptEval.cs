@@ -212,6 +212,45 @@ internal static class IllustratorScriptEval
         return ParseEnvelope(raw, wrapped);
     }
 
+    // The exact missing-codec sentinel is emitted before entering the
+    // generated body. Only that sentinel permits a second submission.
+    // All other malformed post-dispatch responses are ambiguous.
+    internal static string ExecuteDocumentMutation(
+        object appObject,
+        string body,
+        Func<object, string, int, string> executeScript)
+    {
+        var wrapped = BuildDocumentMutationWrapper(body);
+        var raw = executeScript(appObject, wrapped, NeverShowDebugger);
+        if (IsEsonMissingEnvelope(raw))
+        {
+            EnsureEsonInstalled(appObject, executeScript);
+            raw = executeScript(appObject, wrapped, NeverShowDebugger);
+            if (IsEsonMissingEnvelope(raw))
+                throw new HostAdapterException("eson_bootstrap_failed",
+                    "Illustrator did not retain the ESON runtime after bootstrap.",
+                    retryable: false, ExecutionState.NotStarted);
+        }
+        try
+        {
+            using var json = JsonDocument.Parse(raw);
+            var root = json.RootElement;
+            if (root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("ok", out var ok) &&
+                ok.ValueKind is JsonValueKind.True or JsonValueKind.False &&
+                (!ok.GetBoolean() || root.TryGetProperty("document", out _)))
+            {
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                if (root.EnumerateObject().All(p => seen.Add(p.Name)))
+                    return raw;
+            }
+        }
+        catch (JsonException) { }
+        throw new HostAdapterException("document_mutation_transport_invalid",
+            "Illustrator returned a malformed document mutation envelope.",
+            retryable: false, ExecutionState.Ambiguous);
+    }
+
     private static void EnsureEsonInstalled(
         object appObject,
         Func<object, string, int, string> executeScript)

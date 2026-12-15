@@ -167,21 +167,6 @@ internal static class Program
                 ttlMs = LeaseTtlMs
             });
 
-            var bootstrap = Execute(
-                runtime,
-                Request(
-                    "live-eson-bootstrap",
-                    target,
-                    "script.eval",
-                    JsonElementOf(new
-                    {
-                        kind = "expression",
-                        source = "1+1"
-                    }),
-                    policy: new OperationPolicy(
-                        LeaseId: leaseId)));
-            RequireOk(bootstrap, "ESON bootstrap");
-
             var create = Execute(
                 runtime,
                 Request(
@@ -191,8 +176,8 @@ internal static class Program
                     JsonElementOf(new
                     {
                         documentColorSpace = 1,
-                        width = 256,
-                        height = 256
+                        width = 320,
+                        height = 240
                     }),
                     policy: new OperationPolicy(
                         LeaseId: leaseId)));
@@ -212,6 +197,21 @@ internal static class Program
                 documentName = createdDocumentName
             });
 
+            var bootstrap = Execute(
+                runtime,
+                Request(
+                    "live-eson-bootstrap",
+                    target,
+                    "script.eval",
+                    JsonElementOf(new
+                    {
+                        kind = "expression",
+                        source = "1+1"
+                    }),
+                    policy: new OperationPolicy(
+                        LeaseId: leaseId)));
+            RequireOk(bootstrap, "ESON bootstrap");
+
             var selectorInput =
                 JsonElementOf(new { name = createdDocumentName });
 
@@ -221,7 +221,8 @@ internal static class Program
                     "live-document-read",
                     target,
                     "illustrator.document.read",
-                    selectorInput));
+                    selectorInput,
+                    policy: new OperationPolicy(LeaseId: leaseId)));
             RequireOk(documentRead, "document read");
             RequireBoolean(
                 RequireValue(documentRead),
@@ -235,7 +236,8 @@ internal static class Program
                     "live-artboards-read",
                     target,
                     "illustrator.artboard.read",
-                    selectorInput));
+                    selectorInput,
+                    policy: new OperationPolicy(LeaseId: leaseId)));
             RequireOk(artboards, "artboard structure read");
             var artboardValue = RequireValue(artboards);
             RequireBoolean(
@@ -247,13 +249,22 @@ internal static class Program
                 throw new InvalidOperationException(
                     "Disposable document has no readable artboard.");
 
+            var rect = artboardValue.GetProperty("artboards")[0].GetProperty("artboardRect");
+            if (artboardValue.GetProperty("artboardCount").GetInt32() != 1 ||
+                rect.ValueKind != JsonValueKind.Array || rect.GetArrayLength() != 4 ||
+                Math.Abs(Math.Abs(rect[2].GetDouble() - rect[0].GetDouble()) - 320) > 0.01 ||
+                Math.Abs(Math.Abs(rect[3].GetDouble() - rect[1].GetDouble()) - 240) > 0.01)
+                throw new InvalidOperationException("Native document creation did not preserve one 320 x 240 artboard.");
+            steps.Add(new { step = "cold-create-dimensions", ok = true, artboardRect = rect });
+
             var layers = Execute(
                 runtime,
                 Request(
                     "live-layers-read",
                     target,
                     "illustrator.layer.read",
-                    selectorInput));
+                    selectorInput,
+                    policy: new OperationPolicy(LeaseId: leaseId)));
             RequireOk(layers, "layer structure read");
             var layerValue = RequireValue(layers);
             RequireBoolean(
@@ -316,7 +327,8 @@ internal static class Program
                     "live-artboards-read-controlled",
                     target,
                     "illustrator.artboard.read",
-                    selectorInput));
+                    selectorInput,
+                    policy: new OperationPolicy(LeaseId: leaseId)));
             RequireOk(
                 artboardsAfterControlled,
                 "post-mutation artboard read");
@@ -414,11 +426,12 @@ internal static class Program
                         expectedRevision = revision
                     }),
                     policy: new OperationPolicy(
-                        LeaseId: leaseId)));
+                        LeaseId: leaseId),
+                    postconditions: [ambiguousPostcondition]));
             RequireOk(
                 reconcile,
                 "condition-bound mutation reconciliation");
-            if (reconcile.TargetState != TargetState.Known)
+            if (reconcile.TargetState != TargetState.KnownChanged)
             {
                 throw new InvalidOperationException(
                     $"Mutation reconciliation completed with target state '{reconcile.TargetState}'.");
@@ -430,7 +443,8 @@ internal static class Program
                     "live-artboards-read-reconciled",
                     target,
                     "illustrator.artboard.read",
-                    selectorInput));
+                    selectorInput,
+                    policy: new OperationPolicy(LeaseId: leaseId)));
             RequireOk(
                 artboardsAfterReconcile,
                 "reconciled artboard read");

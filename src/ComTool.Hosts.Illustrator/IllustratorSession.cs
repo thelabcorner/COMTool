@@ -548,35 +548,6 @@ internal sealed class IllustratorSession : IHostSession
                 "'value' must be a non-empty string.");
         }
 
-        if (!IsEsonInstalled())
-        {
-            // The fixed setter encodes its value through ESON. Without the
-            // canonical runtime the mutation cannot be dispatched at all, so
-            // this fails before dispatch (not_started), not ambiguously.
-            return new OperationResult
-            {
-                ProtocolVersion = ProtocolVersion.Current,
-                Id = request.Id,
-                Operation = request.Operation,
-                Ok = false,
-                Status = OperationStatus.Failed,
-                TargetState = TargetState.Known,
-                Error = new ProtocolError
-                {
-                    Kind = "eson_bootstrap_required",
-                    Message =
-                        "The canonical ESON runtime is not installed in the host; the fixed property put cannot be dispatched.",
-                    Retryable = false,
-                    Execution = ExecutionState.NotStarted,
-                    SuggestedActions =
-                    [
-                        "eval_any_script_to_bootstrap_eson",
-                        "retry_operation"
-                    ]
-                }
-            };
-        }
-
         var body = IllustratorComWriteBridge.BuildSetScript(
             target,
             valueElement.GetRawText());
@@ -742,27 +713,7 @@ internal sealed class IllustratorSession : IHostSession
         };
     }
 
-    private bool IsEsonInstalled()
-    {
-        try
-        {
-            var raw = _scriptExecutor(
-                GetApp(),
-                IllustratorScriptEval.EsonPresenceProbeSource,
-                IllustratorScriptEval.NeverShowDebugger);
 
-            return string.Equals(
-                raw,
-                IllustratorScriptEval.EsonReadyToken,
-                StringComparison.Ordinal);
-        }
-        catch (Exception ex) when (
-            ex is HostAdapterException or
-                Microsoft.CSharp.RuntimeBinder.RuntimeBinderException)
-        {
-            return false;
-        }
-    }
 
     private OperationResult PluginMessage(OperationRequest request)
     {

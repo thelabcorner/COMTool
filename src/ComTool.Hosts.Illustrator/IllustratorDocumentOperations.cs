@@ -1279,21 +1279,26 @@ internal static class IllustratorDocumentOperations
         double? width,
         double? height)
     {
-        var expression =
-            documentColorSpace is null
-                ? "app.documents.add()"
-                : $"app.documents.add({documentColorSpace.Value})";
-
-        // app.documents.add(last arg) is numArtboards, so width/height cannot
-        // be supplied together (that would silently create artboards). The
-        // optional dimensions are validated in the adapter and are attached
-        // only as request identity, never as positional artboard arguments.
-        _ = width;
-        _ = height;
+        // ExtendScript requires actual enum values, not COM integers.
+        // Width and height are the second and third positional parameters.
+        var args = new List<string>();
+        if (documentColorSpace is not null || width is not null || height is not null)
+            args.Add(documentColorSpace switch
+            {
+                DocumentColorSpaceRgb => "DocumentColorSpace.RGB",
+                DocumentColorSpaceCmyk => "DocumentColorSpace.CMYK",
+                null => "undefined",
+                _ => throw new ArgumentOutOfRangeException(nameof(documentColorSpace))
+            });
+        if (width is not null || height is not null)
+            args.Add(width?.ToString("R", System.Globalization.CultureInfo.InvariantCulture) ?? "undefined");
+        if (height is not null)
+            args.Add(height.Value.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
 
         return
-            "var __ct_doc=(" + expression + ");" +
-            "return __ct_doc?String(__ct_doc.name):'';";
+            "var __ct_doc=app.documents.add(" + string.Join(",", args) + ");" +
+            "if(!__ct_doc){throw Error('Document creation returned no document');}" +
+            "return {kind:'created',document:String(__ct_doc.name)};";
     }
 
     internal static string BuildOpenDocumentScript(
@@ -1355,32 +1360,32 @@ internal static class IllustratorDocumentOperations
         ClosePolicy closePolicy)
     {
         // The close mode is derived from the runtime-owned policy enum, never
-        // from caller-supplied text. SaveOptions.DONOTSAVECHANGES (2) is
+        // from caller-supplied text. SaveOptions.DONOTSAVECHANGES is
         // required or Illustrator raises a modal save prompt for a dirty
         // document.
         var saveOptions = closePolicy switch
         {
-            ClosePolicy.Save => 1,
-            ClosePolicy.Discard => 2,
-            ClosePolicy.RejectIfUnsaved => 2,
-            _ => 2
+            ClosePolicy.Save => "SaveOptions.SAVECHANGES",
+            ClosePolicy.Discard => "SaveOptions.DONOTSAVECHANGES",
+            ClosePolicy.RejectIfUnsaved => "SaveOptions.DONOTSAVECHANGES",
+            _ => throw new ArgumentOutOfRangeException(nameof(closePolicy))
         };
 
         var body =
-            "var __ct_doc=app.documents.item(__ct_i);" +
+            "var __ct_doc=app.documents[__ct_i];" +
+            "var __ct_name=String(__ct_doc.name);" +
             "__ct_doc.close(__ct_s);" +
-            "return String(__ct_doc.name);";
+            "return {kind:'closed',document:__ct_name};";
 
         return body
             .Replace(
                 "__ct_i",
-                (index + 1).ToString(
+                index.ToString(
                     System.Globalization.CultureInfo.InvariantCulture),
                 StringComparison.Ordinal)
             .Replace(
                 "__ct_s",
-                saveOptions.ToString(
-                    System.Globalization.CultureInfo.InvariantCulture),
+                saveOptions,
                 StringComparison.Ordinal);
     }
 
@@ -1415,10 +1420,8 @@ internal static class IllustratorDocumentOperations
         string raw;
         try
         {
-            raw = executeScript(
-                appObject,
-                IllustratorScriptEval.BuildDocumentMutationWrapper(script),
-                IllustratorScriptEval.NeverShowDebugger);
+            raw = IllustratorScriptEval.ExecuteDocumentMutation(
+                appObject, script, executeScript);
         }
         catch (HostAdapterException ex)
         {
@@ -1533,6 +1536,7 @@ internal static class IllustratorDocumentOperations
             document = BuildDocumentIdentity(document),
             index,
             active = false,
+            exists = true,
             ambiguous = false
         });
 
