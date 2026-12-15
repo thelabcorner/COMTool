@@ -1,0 +1,96 @@
+{
+  "repo": "COMTool",
+  "title": "COMTool v2",
+  "subtitle": "One execution authority.",
+  "description": "A single mechanical authorization rotor mediates serialized commands between two execution flanges.",
+  "versions": {
+    "sieve": "15ce4ab6d9b5021e63f156a1c1683f36158a179f",
+    "phasor": "00c45d604b15c9178000f2b9d264e4b5a2deba2d"
+  },
+  "viewBox": [
+    0,
+    0,
+    1200,
+    400
+  ],
+  "duration": 10000,
+  "fps": 16,
+  "svgSha256": "aa93a6f216b19f1ad5285ae328fbc8df575407fc2ae95e1ab0f6dc789bf3dc3e",
+  "stillSha256": "83a264af91e9d4c37655c89cd294a9f46673275a6156c6da7bafcfbce3550fee",
+  "sieveReport": {
+    "strategy": "dyadic",
+    "objective": "playback",
+    "width": 216,
+    "height": 156,
+    "columns": 216,
+    "rows": 156,
+    "cells": 33696,
+    "intervals": 160,
+    "sampleCount": 5425056,
+    "durationMs": 10000,
+    "fps": 16,
+    "bytes": 814768,
+    "staticCells": 31776,
+    "dynamicCells": 1920,
+    "changedCells": 17364,
+    "loopSeamCells": 0,
+    "cohorts": 1554,
+    "tracks": 318,
+    "paths": 319,
+    "geometryCopies": 23353,
+    "selectionScore": 2117296,
+    "candidateBytes": {
+      "frames": 2324222,
+      "cohorts": 706095,
+      "intervals": 919334,
+      "dyadic": 814768,
+      "hybrid": 814768
+    },
+    "candidateMetrics": {
+      "frames": {
+        "bytes": 2324222,
+        "tracks": 1,
+        "paths": 2,
+        "geometryCopies": 81378,
+        "score": 9300984,
+        "peakVisibleTracks": 1
+      },
+      "cohorts": {
+        "bytes": 706095,
+        "tracks": 1554,
+        "paths": 1555,
+        "geometryCopies": 1920,
+        "score": 7071279
+      },
+      "intervals": {
+        "bytes": 919334,
+        "tracks": 2537,
+        "paths": 2538,
+        "geometryCopies": 9047,
+        "score": 11310886,
+        "peakVisibleTracks": 262
+      },
+      "dyadic": {
+        "bytes": 814768,
+        "tracks": 318,
+        "paths": 319,
+        "geometryCopies": 23353,
+        "score": 2117296,
+        "peakVisibleTracks": 8
+      },
+      "hybrid": {
+        "bytes": 814768,
+        "tracks": 318,
+        "paths": 319,
+        "geometryCopies": 23353,
+        "score": 2117296,
+        "peakVisibleTracks": 8
+      }
+    },
+    "skippedCandidates": [],
+    "skipReasons": {},
+    "frameError": "zero at sampled grid states",
+    "continuousError": "not certified"
+  },
+  "phasorReport": null
+}

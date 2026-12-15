@@ -1,6 +1,11 @@
 <div align="center">
 
-# COMTool
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme-hero/hero-still.svg">
+  <img src="assets/readme-hero/hero.svg" alt="COMTool v2. One execution authority. A single mechanical authorization rotor mediates serialized commands between two execution flanges." width="100%">
+</picture>
+
+COMTool
 
 ## Guarded automation runtime for Adobe desktop applications
 
