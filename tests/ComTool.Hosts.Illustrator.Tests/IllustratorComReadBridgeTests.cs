@@ -7,7 +7,22 @@ namespace ComTool.Hosts.Illustrator.Tests;
 public sealed class IllustratorComReadBridgeTests
 {
     [Fact]
-    public void GetReadsPrimitiveProperty()
+    public void GetHandlesMultidimensionalAndCyclicArrays()
+    {
+        var matrix = Array.CreateInstance(typeof(int), new[] { 2, 2 }, new[] { 3, -2 });
+        matrix.SetValue(7, 3, -2);
+        var cycle = new object[1];
+        cycle[0] = cycle;
+        var root = new FakeArrayRoot { Matrix = matrix, Cycle = cycle };
+        var result = IllustratorComReadBridge.Get(root, "Matrix");
+        Assert.Equal(7, result.GetProperty("items")[0].GetInt32());
+        Assert.Equal(3, result.GetProperty("_lowerBounds")[0].GetInt32());
+        var nested = IllustratorComReadBridge.Get(root, "Cycle");
+        for (var i = 0; i < 16; i++) nested = nested[0];
+        Assert.True(nested.GetProperty("_truncated").GetBoolean());
+    }
+
+    [Fact]    public void GetReadsPrimitiveProperty()
     {
         var root = FakeApplication.Create();
 
@@ -136,7 +151,18 @@ public sealed class IllustratorComReadBridgeTests
     }
 
     [Fact]
-    public void CallReadRejectsObjectArguments()
+    public void CallReadRejectsNonfiniteAndOversizedArgsBeforeTraversal()
+    {
+        var root = new object();
+        using var overflow = JsonDocument.Parse("[1e999]");
+        Assert.Throws<ArgumentException>(() => IllustratorComReadBridge.CallRead(
+            root, "Missing.GetByName", overflow.RootElement));
+        using var oversized = JsonDocument.Parse(JsonSerializer.Serialize(new int[33]));
+        Assert.Throws<ArgumentException>(() => IllustratorComReadBridge.CallRead(
+            root, "Missing.GetByName", oversized.RootElement));
+    }
+
+    [Fact]    public void CallReadRejectsObjectArguments()
     {
         var root = FakeApplication.Create();
 
@@ -300,4 +326,10 @@ public sealed class FakeLayer
 public sealed class FakePathItems
 {
     public int Count => 0;
+}
+
+public sealed class FakeArrayRoot
+{
+    public Array Matrix { get; init; } = Array.Empty<int>();
+    public object[] Cycle { get; init; } = [];
 }

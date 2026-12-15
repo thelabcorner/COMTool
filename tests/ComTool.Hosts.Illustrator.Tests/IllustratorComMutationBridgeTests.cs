@@ -511,7 +511,7 @@ public sealed class IllustratorComMutationBridgeTests
                 () => IllustratorComMutationBridge.ApplySet(root, plan)));
 
         Assert.Equal("com_member_not_found", error.Kind);
-        Assert.Equal(ExecutionState.Started, error.Execution);
+        Assert.Equal(ExecutionState.NotStarted, error.Execution);
     }
 
     [Fact]
@@ -654,6 +654,44 @@ public sealed class IllustratorComMutationBridgeTests
         Assert.Null(IllustratorComMutationBridge.ProjectResult(null));
     }
 
+    [Fact]
+    public void ProjectResultPreservesSafeArrayShapeAndNonzeroBounds()
+    {
+        var array = Array.CreateInstance(typeof(int), new[] { 2, 3 }, new[] { -1, 4 });
+        array.SetValue(17, -1, 4);
+        array.SetValue(42, 0, 6);
+        var result = Assert.IsType<Dictionary<string, object?>>(
+            IllustratorComMutationBridge.ProjectResult(array));
+        Assert.Equal(new[] { 2, 3 }, Assert.IsType<int[]>(result["_dimensions"]));
+        Assert.Equal(new[] { -1, 4 }, Assert.IsType<int[]>(result["_lowerBounds"]));
+        var items = Assert.IsType<List<object?>>(result["items"]);
+        Assert.Equal(17, items[0]);
+        Assert.Equal(42, items[5]);
+    }
+
+    [Fact]
+    public void ProjectResultNonfiniteValuesRemainSerializable()
+    {
+        var result = IllustratorComMutationBridge.ProjectResult(
+            new object[] { double.NaN, double.PositiveInfinity, float.NegativeInfinity });
+        Assert.Equal("[\u0022NaN\u0022,\u0022Infinity\u0022,\u0022-Infinity\u0022]",
+            JsonSerializer.Serialize(result));
+    }
+
+    [Fact]
+    public void IndexedMutationRetriesRejectedLookupButDispatchesOnlyOnce()
+    {
+        RunSta(() =>
+        {
+            var root = new FakeRoot();
+            root.Items.RejectNextLookup = true;
+            var plan = CallPlan("""{"path":"Items[0].Save","args":[]}""");
+            IllustratorComMutationBridge.InvokeCall(root, plan);
+            Assert.Equal(2, root.Items.LookupCount);
+            Assert.Equal(1, root.Items.Items[0].SaveCallCount);
+            return true;
+        });
+    }
     private static object? ConvertedComValue(string json)
     {
         var plan = IllustratorComMutationBridge.ParseSetInput(
@@ -789,9 +827,17 @@ public sealed class IllustratorComMutationBridgeTests
         public FakeTarget[] Items { get; }
 
         public int? LastRequestedItemIndex { get; private set; }
+        public bool RejectNextLookup { get; set; }
+        public int LookupCount { get; private set; }
 
         public object Item(int index)
         {
+            LookupCount++;
+            if (RejectNextLookup)
+            {
+                RejectNextLookup = false;
+                throw new COMException("Busy lookup", RpcECallRejected);
+            }
             LastRequestedItemIndex = index;
             return Items[index - 1];
         }
