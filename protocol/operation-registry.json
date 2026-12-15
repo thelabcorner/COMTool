@@ -25,6 +25,16 @@
                            "mutationResolution":  "fixed"
                        },
                        {
+                           "name":  "core.operations.search",
+                           "version":  "1",
+                           "mutationClass":  "read_only",
+                           "requiresTarget":  false,
+                           "executionScope":  "runtime",
+                           "host":  null,
+                           "requiresLease":  false,
+                           "mutationResolution":  "fixed"
+                       },
+                       {
                            "name":  "core.operation.describe",
                            "version":  "1",
                            "mutationClass":  "read_only",
@@ -89,6 +99,16 @@
                            "version":  "1",
                            "mutationClass":  "external_side_effect",
                            "requiresTarget":  false,
+                           "executionScope":  "runtime",
+                           "host":  null,
+                           "requiresLease":  false,
+                           "mutationResolution":  "fixed"
+                       },
+                       {
+                           "name":  "core.target.operations.search",
+                           "version":  "1",
+                           "mutationClass":  "read_only",
+                           "requiresTarget":  true,
                            "executionScope":  "runtime",
                            "host":  null,
                            "requiresLease":  false,

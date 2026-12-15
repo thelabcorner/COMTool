@@ -248,7 +248,8 @@ internal static class IllustratorComMutationBridge
                 plan.Member,
                 plan.Args);
 
-            return ProjectResult(result);
+            var budget = 65536;
+            return ProjectResultCore(result, 0, root, owned, ref budget);
         }
         finally
         {
@@ -266,6 +267,16 @@ internal static class IllustratorComMutationBridge
     /// </summary>
     internal static object? ProjectResult(object? value, int depth = 0)
     {
+        var owned = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var budget = 65536;
+        try { return ProjectResultCore(value, depth, null, owned, ref budget); }
+        finally { ReleaseAll(owned); }
+    }
+
+    private static object? ProjectResultCore(object? value, int depth, object? root, HashSet<object> owned, ref int budget)
+    {
+        if (value is double d && !double.IsFinite(d)) return d.ToString(CultureInfo.InvariantCulture);
+        if (value is float f && !float.IsFinite(f)) return f.ToString(CultureInfo.InvariantCulture);
         switch (value)
         {
             case null:
@@ -290,7 +301,7 @@ internal static class IllustratorComMutationBridge
 
         if (value is Array array)
         {
-            if (depth >= MaxResultDepth)
+            if (depth >= MaxResultDepth || budget <= 0)
             {
                 return new Dictionary<string, object?>
                 {
@@ -299,30 +310,33 @@ internal static class IllustratorComMutationBridge
                 };
             }
 
-            var lower = array.GetLowerBound(0);
-            var limit = Math.Min(array.Length, MaxArrayElements);
+            var limit = Math.Min(Math.Min(array.Length, MaxArrayElements), budget);
+            budget -= limit;
             var items = new List<object?>(limit);
+            foreach (var element in array)
+            {
+                if (items.Count == limit) break;
+                items.Add(ProjectResultCore(element, depth + 1, root, owned, ref budget));
+            }
 
-            for (var i = 0; i < limit; i++)
-                items.Add(ProjectResult(array.GetValue(lower + i), depth + 1));
-
-            return items;
+            return array.Rank == 1 && limit == Math.Min(array.Length, MaxArrayElements) ? items : new Dictionary<string, object?>
+            {
+                ["_comType"] = typeof(Array).FullName,
+                ["_dimensions"] = Enumerable.Range(0, array.Rank).Select(array.GetLength).ToArray(),
+                ["_lowerBounds"] = Enumerable.Range(0, array.Rank).Select(array.GetLowerBound).ToArray(),
+                ["_length"] = array.Length,
+                ["_truncated"] = items.Count < array.Length,
+                ["items"] = items
+            };
         }
 
         if (Marshal.IsComObject(value))
         {
-            try
+            if (!ReferenceEquals(value, root)) owned.Add(value);
+            return new Dictionary<string, object?>
             {
-                return new Dictionary<string, object?>
-                {
-                    ["_comType"] = value.GetType().FullName
-                        ?? value.GetType().Name
-                };
-            }
-            finally
-            {
-                IllustratorComInterop.Release(value);
-            }
+                ["_comType"] = value.GetType().FullName ?? value.GetType().Name
+            };
         }
 
         if (value is Enum)
@@ -332,6 +346,21 @@ internal static class IllustratorComMutationBridge
     }
 
     private static object ResolveParent(
+        object root,
+        IReadOnlyList<ComAutomationPathSegment> segments,
+        string path,
+        HashSet<object> owned)
+    {
+        try { return ResolveParentCore(root, segments, path, owned); }
+        catch (HostAdapterException ex) when (ex.Execution != ExecutionState.NotStarted)
+        {
+            // Traversal is observational: the requested mutation was never dispatched.
+            throw new HostAdapterException(ex.Kind, ex.Message, ex.Retryable,
+                ExecutionState.NotStarted, ex.HResultCode, ex, ex.Evidence);
+        }
+    }
+
+    private static object ResolveParentCore(
         object root,
         IReadOnlyList<ComAutomationPathSegment> segments,
         string path,
@@ -356,6 +385,7 @@ internal static class IllustratorComMutationBridge
                     ExecutionState.Started);
             }
 
+            Track(owned, next, root);
             if (segment.Index is { } index)
             {
                 var indexed = LateItem(next, index, path);
@@ -373,7 +403,6 @@ internal static class IllustratorComMutationBridge
                 next = indexed;
             }
 
-            Track(owned, next, root);
             current = next;
         }
 
@@ -416,12 +445,12 @@ internal static class IllustratorComMutationBridge
         object target,
         int index,
         string path) =>
-        InvokeMemberCore(
+        IllustratorComInterop.RetryRead(() => InvokeMemberCore(
             target,
             "Item",
             BindingFlags.InvokeMethod,
             [index + 1],
-            path);
+            path));
 
     private static object? InvokeMemberCore(
         object target,
@@ -539,7 +568,7 @@ internal static class IllustratorComMutationBridge
         }
     }
 
-    private static bool TryConvertValue(
+    internal static bool TryConvertValue(
         JsonElement value,
         string pointer,
         int depth,

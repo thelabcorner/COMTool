@@ -17,6 +17,7 @@ public sealed class OperationCatalogIntegrationTests
 
     [Theory]
     [InlineData("core.operations.list")]
+    [InlineData("core.operations.search")]
     [InlineData("core.operation.describe")]
     [InlineData("core.adobe.probe")]
     public void RuntimeOperationIntrospectionIsReadOnlyAndTargetIndependent(

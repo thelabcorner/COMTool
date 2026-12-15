@@ -35,8 +35,11 @@ internal static class IllustratorScriptRunFile
             "resultMode"
         };
 
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var property in input.EnumerateObject())
         {
+            if (!seen.Add(property.Name))
+                throw new ArgumentException($"Duplicate script.runFile input field '{property.Name}'.");
             if (!allowed.Contains(property.Name))
             {
                 throw new ArgumentException(

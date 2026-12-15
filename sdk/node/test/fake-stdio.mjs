@@ -79,6 +79,26 @@ for await (const line of rl) {
       ]);
       break;
 
+    case 'core.operations.search':
+      response = success(request, {
+        total: 1, count: 1, offset: 0, limit: request.input?.limit ?? 8,
+        nextOffset: null, catalogOnly: true,
+        operations: [{
+          ...operationDescriptor('script.eval', true, true, 'host', 'illustrator', 'unknown', 'declared_or_unknown'),
+          summary: 'Evaluate ExtendScript.', exampleCount: 1
+        }]
+      });
+      if (request.input?.query === 'malformed') response.result.value.count = 99;
+      break;
+
+    case 'core.target.operations.search':
+      response = success(request, {
+        total: 1, count: 1, offset: 0, limit: request.input?.limit ?? 8,
+        nextOffset: null, catalogOnly: false, target: request.target,
+        operations: [operationDescriptor('script.eval', true, true, 'host', 'illustrator', 'unknown', 'declared_or_unknown')]
+      });
+      break;
+
     case 'core.operation.describe': {
       const name = request.input?.name;
       const known = {
@@ -292,7 +312,8 @@ for await (const line of rl) {
         isPartial:
           offset !== 0 ||
           content.length !== artifactContent.length,
-        contentBase64: content.toString('base64')
+        contentBase64: request.input?.artifactId === 'art_bad_encoding'
+          ? content.toString('base64').replace(/.$/, '!') : content.toString('base64')
       });
       break;
       }
@@ -504,6 +525,14 @@ for await (const line of rl) {
 
     case 'script.eval':
       {
+        if (request.input?.source === '/* missing execution certificate */ 42') {
+          response = {
+            protocolVersion: 1, id: request.id, operation: request.operation,
+            ok: false, status: 'failed', targetState: 'known',
+            error: { kind: 'synthetic_failure', message: 'Execution certificate missing.' }
+          };
+          break;
+        }
         const discard = request.input?.resultMode === 'discard';
         const present = !discard && (
           request.input?.kind === 'expression' ||

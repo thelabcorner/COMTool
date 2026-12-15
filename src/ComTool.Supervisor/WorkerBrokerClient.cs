@@ -175,7 +175,7 @@ public sealed class WorkerBrokerClient : IAsyncDisposable
                         Accepted = false,
                         Error = validationError
                     }),
-                    cancellationToken).ConfigureAwait(false);
+                    connectCts.Token).ConfigureAwait(false);
 
                 throw new InvalidDataException(validationError);
             }
@@ -186,7 +186,7 @@ public sealed class WorkerBrokerClient : IAsyncDisposable
                     BrokerVersion = BrokerVersion.Current,
                     Accepted = true
                 }),
-                cancellationToken).ConfigureAwait(false);
+                connectCts.Token).ConfigureAwait(false);
 
             var worker = new BrokerWorkerStatus
             {
@@ -220,6 +220,7 @@ public sealed class WorkerBrokerClient : IAsyncDisposable
                 await framed.DisposeAsync().ConfigureAwait(false);
 
             await pipe.DisposeAsync().ConfigureAwait(false);
+            WorkerProcessStartup.CloseDiagnostics(process);
             process?.Dispose();
             throw;
         }
@@ -398,6 +399,12 @@ public sealed class WorkerBrokerClient : IAsyncDisposable
         }
         catch (WorkerDispatchException ex)
         {
+            if (ex.Kind == "worker_request_too_large")
+                return new WorkerOperationOutcome(
+                    InvalidRequest(request, ex.Kind, ex.Message, ExecutionState.NotStarted)
+                        with { TargetState = _state.Snapshot().State },
+                    NotStartedCertified: true);
+
             ApplyDispatchFailure(mutationClass, ex);
 
             var targetState = _state.Snapshot().State;
@@ -599,8 +606,9 @@ public sealed class WorkerBrokerClient : IAsyncDisposable
         {
             await _framed.DisposeAsync().ConfigureAwait(false);
             await _pipe.DisposeAsync().ConfigureAwait(false);
+            WorkerProcessStartup.CloseDiagnostics(_process);
             _process.Dispose();
-            _commandGate.Dispose();
+            // Queued callers may still need to release this managed semaphore.
         }
     }
 
@@ -638,6 +646,8 @@ public sealed class WorkerBrokerClient : IAsyncDisposable
 
         try
         {
+            if (kind != BrokerCommandKind.Shutdown)
+                ThrowIfDisposed();
             EnsureWorkerAlive();
 
             var command = new BrokerCommand
@@ -658,10 +668,16 @@ public sealed class WorkerBrokerClient : IAsyncDisposable
             {
                 // Once a frame write begins, a mutating command is conservatively
                 // considered potentially dispatched until the worker proves otherwise.
+                var payload = BrokerJson.Serialize(command);
+                if (payload.Length > _framed.MaxFrameBytes)
+                    throw new WorkerDispatchException(
+                        "worker_request_too_large", "Worker request exceeds the frame limit.",
+                        ExecutionState.NotStarted, queueMs: queueMs);
+                commandCts.Token.ThrowIfCancellationRequested();
                 dispatchBegan = true;
                 await _framed
                     .WriteAsync(
-                        BrokerJson.Serialize(command),
+                        payload,
                         commandCts.Token)
                     .ConfigureAwait(false);
 

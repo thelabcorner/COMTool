@@ -12,9 +12,11 @@ public sealed record OperationPolicy(
     public const int MaxWorkerWatchdogMs = 3_600_000;
 
     /// <summary>
-    /// Budget for replay-safe COM retries that are certified rejected before
-    /// execution. Zero disables retries while still allowing the initial call.
-    /// This budget is independent from the worker watchdog.
+    /// Shared operation allowance for failed retryable COM attempts and backoff.
+    /// Mutations may retry only certified pre-execution rejection; read-only
+    /// helpers may also retry transient transport failures. Zero permits initial
+    /// calls but no retries. Successful calls do not consume this allowance.
+    /// The independent worker watchdog bounds execution itself.
     /// </summary>
     public const int MinRetryBudgetMs = 0;
     public const int MaxRetryBudgetMs = 3_600_000;

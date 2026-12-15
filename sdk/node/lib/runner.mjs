@@ -1,8 +1,10 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants as bufferConstants } from 'node:buffer';
 import { createReadStream } from 'node:fs';
-import { mkdir, rename, writeFile } from 'node:fs/promises';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, extname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import {
   ComToolClient,
@@ -22,6 +24,16 @@ const MIN_WORKER_WATCHDOG_MS = 100;
 const MIN_RETRY_BUDGET_MS = 0;
 const MIN_LEASE_TTL_MS = 1_000;
 const DEFAULT_RECOVERY_GRACE_MS = 120_000;
+const artifactWriteTails = new Map();
+const WORKFLOW_STATUSES = new Set([
+  'queued', 'running', 'interrupted', 'completed', 'completed_with_errors',
+  'failed', 'reconciliation_required', 'cancelled'
+]);
+
+function validateWorkflowId(jobId) {
+  if (typeof jobId !== 'string' || !jobId.trim() || jobId.length > 128)
+    throw new TypeError('jobId must be a non-empty string of at most 128 characters.');
+}
 
 const SCRIPT_EFFECTS = new Set([
   'unknown',
@@ -42,16 +54,21 @@ class RunnerControlError extends Error {
 }
 
 export function classifyOperationResult(result) {
-  if (result?.ok === true && result?.status === 'completed') {
-    return { classification: 'completed', exitCode: 0, ambiguous: false };
-  }
-
   const execution = result?.error?.execution ?? null;
   if (
     execution === 'ambiguous' ||
     result?.status === 'reconciliation_required' ||
     result?.targetState === 'reconciliation_required'
   ) {
+    return { classification: 'ambiguous', exitCode: 2, ambiguous: true };
+  }
+
+  if (result?.ok === true) {
+    return result.status === 'completed' && !result.error
+      ? { classification: 'completed', exitCode: 0, ambiguous: false }
+      : { classification: 'ambiguous', exitCode: 2, ambiguous: true };
+  }
+  if (result?.status === 'completed') {
     return { classification: 'ambiguous', exitCode: 2, ambiguous: true };
   }
 
@@ -63,7 +80,12 @@ export function classifyOperationResult(result) {
     return { classification: 'failed_not_started', exitCode: 1, ambiguous: false };
   }
 
-  return { classification: 'operation_failed', exitCode: 1, ambiguous: false };
+  if (execution === 'completed') {
+    return { classification: 'operation_failed', exitCode: 1, ambiguous: false };
+  }
+  // An absent or unknown execution certificate is not evidence of non-execution.
+  // Callers use this classification to decide whether to retain recovery leases.
+  return { classification: 'ambiguous', exitCode: 2, ambiguous: true };
 }
 
 export class ComToolRunner {
@@ -75,7 +97,7 @@ export class ComToolRunner {
     this.#onEvent = typeof onEvent === 'function' ? onEvent : null;
 
     if (this.#onEvent) {
-      this.#client.on('event', event => this.#onEvent(event));
+      this.#client.on('event', event => this.#notify(event));
     }
   }
 
@@ -104,6 +126,33 @@ export class ComToolRunner {
       );
     }
     return operations;
+  }
+
+  async searchOperations(query = {}, {
+    id = createRequestId('operation-search'), signal, responseTimeoutMs
+  } = {}) {
+    const result = await this.#client.execute(
+      'core.operations.search', query, { id, signal, responseTimeoutMs }
+    );
+    this.#requireOk(result, 'operation_search_failed');
+    const page = unwrapProtocolValue(result.result);
+    if (page?.catalogOnly !== true || !Array.isArray(page.operations) ||
+        page.count !== page.operations.length ||
+        !Number.isSafeInteger(page.total) || page.total < page.count ||
+        !Number.isSafeInteger(page.offset) || page.offset < 0 ||
+        !Number.isSafeInteger(page.limit) || page.limit < 1 || page.limit > 32 ||
+        page.count > page.limit ||
+        page.count !== Math.max(0, Math.min(page.limit, page.total - page.offset)) ||
+        page.nextOffset !== (page.offset + page.count < page.total
+          ? page.offset + page.count : null) ||
+        page.operations.some(item => typeof item?.name !== 'string' ||
+          typeof item.requiresLease !== 'boolean' || typeof item.requiresTarget !== 'boolean' ||
+          typeof item.mutationClass !== 'string' || typeof item.mutationResolution !== 'string')) {
+      throw new RunnerControlError(
+        'operation_search_invalid', 'Runtime returned malformed operation search metadata.', result
+      );
+    }
+    return page;
   }
 
   async describeOperation(name) {
@@ -146,6 +195,81 @@ export class ComToolRunner {
     );
     this.#requireOk(result, 'operation_examples_failed');
     return unwrapProtocolValue(result.result);
+  }
+
+  // Durable workflow identity belongs to the caller; never generate it
+  // implicitly for a submit that may have been accepted before transport loss.
+  async submitWorkflow(jobId, definition, { target, signal, responseTimeoutMs } = {}) {
+    validateWorkflowId(jobId);
+    return this.#client.execute('core.workflow.submit', definition,
+      { id: jobId, target, signal, responseTimeoutMs });
+  }
+
+  async getWorkflow(jobId, {
+    view = 'summary', id = createRequestId('workflow-get'), signal, responseTimeoutMs
+  } = {}) {
+    validateWorkflowId(jobId);
+    if (view !== 'summary' && view !== 'full') throw new TypeError('view must be summary or full.');
+    return this.#client.execute('core.workflow.get', { jobId, view },
+      { id, signal, responseTimeoutMs });
+  }
+
+  async cancelWorkflow(jobId, expectedRevision, options = {}) {
+    return this.#controlWorkflow('cancel', jobId, expectedRevision, options);
+  }
+
+  async resumeWorkflow(jobId, expectedRevision, options = {}) {
+    return this.#controlWorkflow('resume', jobId, expectedRevision, options);
+  }
+
+  async #controlWorkflow(action, jobId, expectedRevision, {
+    id = createRequestId('workflow-' + action), signal, responseTimeoutMs
+  } = {}) {
+    validateWorkflowId(jobId);
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)
+      throw new TypeError('expectedRevision must be a non-negative safe integer.');
+    return this.#client.execute('core.workflow.' + action, { jobId, expectedRevision },
+      { id, signal, responseTimeoutMs });
+  }
+
+  async waitForWorkflow(jobId, {
+    timeoutMs = 60_000, pollIntervalMs = 250, signal, responseTimeoutMs
+  } = {}) {
+    validateWorkflowId(jobId);
+    validateBoundedInteger(timeoutMs, 'timeoutMs', 1, 2_147_483_647);
+    validateBoundedInteger(pollIntervalMs, 'pollIntervalMs', 50, 60_000);
+    if (responseTimeoutMs !== undefined)
+      validateBoundedInteger(responseTimeoutMs, 'responseTimeoutMs', 1, 2_147_483_647);
+    const deadline = performance.now() + timeoutMs;
+    let last = null;
+    let revision = -1;
+    while (true) {
+      signal?.throwIfAborted();
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining <= 0) return { outcome: 'timeout', jobId, snapshot: last };
+      const result = await this.getWorkflow(jobId, {
+        signal, responseTimeoutMs: Math.min(remaining, responseTimeoutMs ?? remaining)
+      }).catch(error => {
+        if (error instanceof ComToolTransportError && error.kind === 'response_wait_timeout' &&
+            performance.now() >= deadline - 1) return null;
+        throw error;
+      });
+      if (result === null) return { outcome: 'timeout', jobId, snapshot: last };
+      if (!result.ok) return { outcome: 'observation_failed', jobId, snapshot: last, operation: result };
+      const snapshot = unwrapProtocolValue(result.result);
+      if (snapshot?.view !== 'summary' || snapshot.jobId !== jobId ||
+          !Number.isSafeInteger(snapshot.revision) || snapshot.revision < revision ||
+          !WORKFLOW_STATUSES.has(snapshot.status)) {
+        throw new RunnerControlError('workflow_summary_invalid',
+          'Workflow observation did not contain a valid monotonic summary.', result);
+      }
+      last = snapshot;
+      revision = snapshot.revision;
+      if (snapshot.status !== 'queued' && snapshot.status !== 'running')
+        return { outcome: 'settled', jobId, snapshot };
+      const wait = Math.min(pollIntervalMs, Math.max(0, deadline - performance.now()));
+      if (wait > 0) await sleep(wait, undefined, { signal });
+    }
   }
 
   async knowledgeDescribe({
@@ -301,7 +425,7 @@ export class ComToolRunner {
       maxBytes,
       'maxBytes',
       1,
-      Number.MAX_SAFE_INTEGER
+      bufferConstants.MAX_LENGTH
     );
 
     const described = await this.describeArtifact(artifactId, {
@@ -314,7 +438,8 @@ export class ComToolRunner {
       !descriptor ||
       !Number.isSafeInteger(descriptor.byteCount) ||
       descriptor.byteCount < 0 ||
-      typeof descriptor.sha256 !== 'string'
+      descriptor.artifactId !== artifactId.trim() ||
+      typeof descriptor.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(descriptor.sha256)
     ) {
       throw new RunnerControlError(
         'artifact_descriptor_invalid',
@@ -330,7 +455,9 @@ export class ComToolRunner {
       );
     }
 
-    const chunks = [];
+    // One destination allocation; each decoded page is discarded after copying.
+    const content = Buffer.allocUnsafe(descriptor.byteCount);
+    const hash = createHash('sha256');
     let offset = 0;
     while (offset < descriptor.byteCount) {
       const length = Math.min(
@@ -358,6 +485,10 @@ export class ComToolRunner {
         );
       }
 
+      if (typeof page.contentBase64 !== 'string' ||
+          page.contentBase64.length !== 4 * Math.ceil(length / 3)) {
+        throw new RunnerControlError('artifact_page_encoding_invalid', 'Artifact page has invalid base64 size or type.');
+      }
       const bytes = Buffer.from(page.contentBase64, 'base64');
       if (bytes.length !== length) {
         throw new RunnerControlError(
@@ -367,12 +498,15 @@ export class ComToolRunner {
         );
       }
 
-      chunks.push(bytes);
+      if (bytes.toString('base64') !== page.contentBase64) {
+        throw new RunnerControlError('artifact_page_encoding_invalid', 'Artifact page is not canonical base64.');
+      }
+      bytes.copy(content, offset);
+      hash.update(bytes);
       offset += length;
     }
 
-    const content = Buffer.concat(chunks, descriptor.byteCount);
-    const sha256 = createHash('sha256').update(content).digest('hex');
+    const sha256 = hash.digest('hex');
     if (sha256 !== descriptor.sha256) {
       throw new RunnerControlError(
         'artifact_hash_mismatch',
@@ -858,11 +992,7 @@ export class ComToolRunner {
       };
 
       if (artifactDir) {
-        run.artifactPath = await this.writeArtifact(
-          artifactDir,
-          requestId,
-          run
-        );
+        await this.#persistRunArtifact(artifactDir, run);
       }
 
       this.#emit('runner.script.finished', {
@@ -925,11 +1055,7 @@ export class ComToolRunner {
       }
 
       if (artifactDir) {
-        failed.artifactPath = await this.writeArtifact(
-          artifactDir,
-          requestId,
-          failed
-        );
+        await this.#persistRunArtifact(artifactDir, failed);
       }
 
       return failed;
@@ -1139,11 +1265,7 @@ export class ComToolRunner {
       };
 
       if (artifactDir) {
-        run.artifactPath = await this.writeArtifact(
-          artifactDir,
-          requestId,
-          run
-        );
+        await this.#persistRunArtifact(artifactDir, run);
       }
 
       this.#emit('runner.script.finished', {
@@ -1211,11 +1333,7 @@ export class ComToolRunner {
       }
 
       if (artifactDir) {
-        failed.artifactPath = await this.writeArtifact(
-          artifactDir,
-          requestId,
-          failed
-        );
+        await this.#persistRunArtifact(artifactDir, failed);
       }
 
       return failed;
@@ -1326,33 +1444,52 @@ export class ComToolRunner {
     }
 
     if (artifactDir) {
-      test.artifactPath = await this.writeArtifact(
-        artifactDir,
-        test.requestId,
-        test
-      );
+      await this.#persistRunArtifact(artifactDir, test);
     }
 
     return test;
+  }
+
+  async #persistRunArtifact(directory, run) {
+    try {
+      run.artifactPath = await this.writeArtifact(directory, run.requestId, run);
+    } catch (error) {
+      // Local evidence persistence is independent of the Adobe execution outcome.
+      // Never replace a confirmed result or discard an ambiguous recovery identity.
+      run.artifactError = serializeUnknownError(error);
+    }
   }
 
   async writeArtifact(directory, requestId, value) {
     const root = resolve(directory);
     await mkdir(root, { recursive: true });
 
-    const safeId = requestId
-      .replace(/[^A-Za-z0-9_.-]/g, '_')
-      .slice(0, 128);
-    const path = join(root, `${safeId}.json`);
-    const temp = `${path}.tmp-${process.pid}-${Date.now()}`;
-
-    await writeFile(
-      temp,
-      JSON.stringify(redactForArtifact(value), null, 2) + '\n',
-      { encoding: 'utf8', flag: 'wx' }
-    );
-    await rename(temp, path);
-    return path;
+    requireNonEmptyString(requestId, 'requestId');
+    const safeId = requestId.replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 80);
+    // Digest distinguishes sanitized collisions and Windows case-insensitive names.
+    const digest = createHash('sha256').update(requestId).digest('hex');
+    const path = join(root, `run-${safeId}-${digest}.json`);
+    // Windows can reject simultaneous replace operations for the same file.
+    // Serialize only the destination, not unrelated artifact writes.
+    const key = process.platform === 'win32' ? path.toLowerCase() : path;
+    const payload = JSON.stringify(redactForArtifact(value), null, 2) + '\n';
+    const previous = artifactWriteTails.get(key) ?? Promise.resolve();
+    const write = previous.catch(() => {}).then(async () => {
+      const temp = join(root, `.comtool-tmp-${randomUUID()}`);
+      try {
+        await writeFile(temp, payload, { encoding: 'utf8', flag: 'wx' });
+        await rename(temp, path);
+        return path;
+      } finally {
+        await rm(temp, { force: true }).catch(() => {});
+      }
+    });
+    artifactWriteTails.set(key, write);
+    try {
+      return await write;
+    } finally {
+      if (artifactWriteTails.get(key) === write) artifactWriteTails.delete(key);
+    }
   }
 
   #requireOk(result, kind) {
@@ -1365,8 +1502,17 @@ export class ComToolRunner {
     );
   }
 
+  #notify(event) {
+    try {
+      // Observers are diagnostics, never part of operation settlement.
+      Promise.resolve(this.#onEvent?.(event)).catch(() => {});
+    } catch {
+      // A synchronous observer failure cannot change execution truth.
+    }
+  }
+
   #emit(event, fields = {}) {
-    this.#onEvent?.({
+    this.#notify({
       timestamp: new Date().toISOString(),
       event,
       ...fields

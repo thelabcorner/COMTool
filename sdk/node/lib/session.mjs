@@ -7,6 +7,10 @@ export class ComToolTargetSession {
   #runner;
   #target;
   #leaseId;
+  #leaseTransition = false;
+  #leaseUsers = 0;
+  #refreshSequence = 0;
+  #appliedRefreshSequence = 0;
 
   constructor(runner, target, { leaseId = null } = {}) {
     if (
@@ -21,34 +25,44 @@ export class ComToolTargetSession {
     validateOptionalLeaseId(leaseId);
 
     this.#runner = runner;
-    this.#target = target;
-    this.#leaseId = leaseId;
+    this.#target = structuredClone(target);
+    this.#leaseId = leaseId ?? null;
   }
 
   get target() {
-    return this.#target;
+    return structuredClone(this.#target);
   }
 
   get identity() {
-    return this.#target.identity ?? null;
+    return structuredClone(this.#target.identity ?? null);
   }
 
   get leaseId() {
     return this.#leaseId;
   }
 
+  get leaseBusy() {
+    return this.#leaseTransition || this.#leaseUsers !== 0;
+  }
+
   bindLease(leaseId) {
+    this.#ensureLeaseIdle();
     validateLeaseId(leaseId);
+    if (this.#leaseId !== null && this.#leaseId !== leaseId) {
+      throw new Error('Unbind or release the current lease before binding another.');
+    }
     this.#leaseId = leaseId;
     return this;
   }
 
   unbindLease() {
+    this.#ensureLeaseIdle();
     this.#leaseId = null;
     return this;
   }
 
   async refreshTarget({ refresh = true } = {}) {
+    const sequence = ++this.#refreshSequence;
     const targets = await this.#runner.listTargets({ refresh });
     const current = targets.find(entry =>
       entry?.running === true &&
@@ -72,8 +86,11 @@ export class ComToolTargetSession {
       );
     }
 
-    this.#target = current;
-    return current;
+    if (sequence > this.#appliedRefreshSequence) {
+      this.#target = structuredClone(current);
+      this.#appliedRefreshSequence = sequence;
+    }
+    return this.target;
   }
 
   async acquireLease(options = {}) {
@@ -83,31 +100,30 @@ export class ComToolTargetSession {
       );
     }
 
-    const lease = await this.#runner.acquireLease(
-      this.#target,
-      options
-    );
-    this.#leaseId = lease.id;
-    return lease;
+    return this.#transitionLease(async () => {
+      const lease = await this.#runner.acquireLease(this.target, options);
+      validateLeaseId(lease.id);
+      this.#leaseId = lease.id;
+      return lease;
+    });
   }
 
   async renewLease(options = {}) {
     const leaseId = this.#requireLease();
-    return this.#runner.renewLease(
-      this.#target,
-      leaseId,
-      options
-    );
+    return this.#transitionLease(async () => {
+      const result = await this.#runner.renewLease(this.target, leaseId, options);
+      if (result.id !== leaseId) throw new Error('Lease renewal returned a different lease identity.');
+      return result;
+    });
   }
 
   async releaseLease() {
     const leaseId = this.#requireLease();
-    const result = await this.#runner.releaseLease(
-      this.#target,
-      leaseId
-    );
-    this.#leaseId = null;
-    return result;
+    return this.#transitionLease(async () => {
+      const result = await this.#runner.releaseLease(this.target, leaseId);
+      if (result?.ok === true) this.#leaseId = null;
+      return result;
+    });
   }
 
   async execute(
@@ -123,24 +139,24 @@ export class ComToolTargetSession {
       useLease = true
     } = {}
   ) {
-    const mergedPolicy = mergePolicy(
-      policy,
-      useLease ? this.#leaseId : null
-    );
-
-    return this.#runner.client.execute(
-      operation,
-      input,
-      {
-        id,
-        target: this.#target.target,
-        policy: mergedPolicy,
-        preconditions,
-        postconditions,
-        signal,
-        responseTimeoutMs
-      }
-    );
+    if (typeof useLease !== 'boolean') throw new TypeError('useLease must be a boolean.');
+    if (useLease) this.#ensureLeaseStable();
+    if (!useLease && policy?.leaseId !== undefined) {
+      throw new TypeError('useLease: false cannot be combined with policy.leaseId.');
+    }
+    const mergedPolicy = mergePolicy(policy, useLease ? this.#leaseId : null);
+    const dispatch = () => this.#runner.client.execute(operation, input, {
+      id,
+      target: { ...this.#target.target },
+      policy: mergedPolicy,
+      preconditions,
+      postconditions,
+      signal,
+      responseTimeoutMs
+    });
+    return mergedPolicy?.leaseId !== undefined
+      ? this.#usingLease(dispatch)
+      : dispatch();
   }
 
   async reconcile(options = {}) {
@@ -148,7 +164,7 @@ export class ComToolTargetSession {
     return this.execute(
       'core.target.reconcile',
       {},
-      options
+      { ...options, useLease: true }
     );
   }
 
@@ -172,7 +188,8 @@ export class ComToolTargetSession {
       { incidentRequestId, expectedRevision },
       {
         ...options,
-        postconditions
+        postconditions,
+        useLease: true
       }
     );
   }
@@ -208,7 +225,7 @@ export class ComToolTargetSession {
     return this.execute(
       'core.target.incident.resolve',
       input,
-      options
+      { ...options, useLease: true }
     );
   }
 
@@ -236,14 +253,15 @@ export class ComToolTargetSession {
     );
   }
 
+  async searchOperations(query = {}, options = {}) {
+    return this.execute('core.target.operations.search', query, options);
+  }
+
   async scriptCodecStatus(options = {}) {
     return this.execute(
       'script.codec.status',
       {},
-      {
-        ...options,
-        useLease: false
-      }
+      options
     );
   }
 
@@ -274,6 +292,20 @@ export class ComToolTargetSession {
     );
   }
 
+  async comSet(path, value, options = {}) {
+    this.#requireLease();
+    if (typeof path !== 'string' || !path.trim()) throw new TypeError('path must be a non-empty string.');
+    if (value === undefined) throw new TypeError('value must be provided (null is allowed).');
+    return this.execute('com.set', { path, value }, { ...options, useLease: true });
+  }
+
+  async comCall(path, args = [], options = {}) {
+    this.#requireLease();
+    if (typeof path !== 'string' || !path.trim()) throw new TypeError('path must be a non-empty string.');
+    if (!Array.isArray(args)) throw new TypeError('args must be an array.');
+    return this.execute('com.call', { path, args }, { ...options, useLease: true });
+  }
+
   async pluginMessage(plugin, selector, input = '', options = {}) {
     this.#requireLease();
     if (typeof plugin !== 'string' || plugin.trim().length === 0) {
@@ -293,91 +325,99 @@ export class ComToolTargetSession {
         selector: selector.trim(),
         input
       },
-      options
+      { ...options, useLease: true }
     );
   }
 
   async openDebugger(input = {}, options = {}) {
     this.#requireLease();
     validatePlainObject(input, 'input');
-    if (input.sessionId !== undefined || input.command !== undefined) {
+    if (Object.hasOwn(input, 'sessionId') || Object.hasOwn(input, 'command')) {
       throw new TypeError(
         'debugger open input must not contain sessionId or command.'
       );
     }
 
-    const result = await this.execute(
-      'debug.session.open',
-      input,
-      options
-    );
-    if (result?.ok !== true) {
-      return { result, session: null };
-    }
-
-    const payload = unwrapProtocolValue(result.result);
-    if (
-      payload == null ||
-      typeof payload !== 'object' ||
-      typeof payload.sessionId !== 'string' ||
-      payload.sessionId.length === 0
-    ) {
-      throw new Error(
-        'debug.session.open completed without a valid sessionId.'
+    return this.#usingLease(async () => {
+      const result = await this.execute(
+        'debug.session.open',
+        input,
+        { ...options, useLease: true }
       );
-    }
+      if (result?.ok !== true) {
+        return { result, session: null };
+      }
 
-    return {
-      result,
-      session: new ComToolDebugSession(
-        this,
-        payload.sessionId,
-        payload
-      )
-    };
+      const payload = unwrapProtocolValue(result.result);
+      if (
+        payload == null ||
+        typeof payload !== 'object' ||
+        typeof payload.sessionId !== 'string' ||
+        payload.sessionId.length === 0
+      ) {
+        throw new Error(
+          'debug.session.open completed without a valid sessionId.'
+        );
+      }
+
+      return {
+        result,
+        session: new ComToolDebugSession(this, payload.sessionId, payload)
+      };
+    });
   }
 
   async runFile(options = {}) {
-    return this.#runner.runFile(
-      bindScriptOptions(
-        options,
-        this.#target,
-        this.#leaseId
-      )
-    );
+    return this.#usingLease(() => this.#runner.runFile(
+      bindScriptOptions(options, this.target, this.#leaseId)
+    ));
   }
 
   async runEval(options = {}) {
-    return this.#runner.runEval(
-      bindScriptOptions(
-        options,
-        this.#target,
-        this.#leaseId
-      )
-    );
+    return this.#usingLease(() => this.#runner.runEval(
+      bindScriptOptions(options, this.target, this.#leaseId)
+    ));
   }
 
   async testFile(options = {}) {
-    return this.#runner.testFile(
-      bindScriptOptions(
-        options,
-        this.#target,
-        this.#leaseId
-      )
-    );
+    return this.#usingLease(() => this.#runner.testFile(
+      bindScriptOptions(options, this.target, this.#leaseId)
+    ));
   }
 
   async testEval(options = {}) {
-    return this.#runner.testEval(
-      bindScriptOptions(
-        options,
-        this.#target,
-        this.#leaseId
-      )
-    );
+    return this.#usingLease(() => this.#runner.testEval(
+      bindScriptOptions(options, this.target, this.#leaseId)
+    ));
+  }
+
+  #ensureLeaseStable() {
+    if (this.#leaseTransition) throw new Error('Target lease transition is in progress; await it before using or changing the lease.');
+  }
+
+  #ensureLeaseIdle() {
+    this.#ensureLeaseStable();
+    if (this.#leaseUsers !== 0) {
+      throw new Error('Lease-bound work is in flight; await settlement before changing the lease.');
+    }
+  }
+
+  async #usingLease(action) {
+    this.#ensureLeaseStable();
+    this.#leaseUsers++;
+    try { return await action(); }
+    finally { this.#leaseUsers--; }
+  }
+
+  async #transitionLease(action) {
+    this.#ensureLeaseIdle();
+    this.#leaseTransition = true;
+    try { return await action(); }
+    finally { this.#leaseTransition = false; }
   }
 
   #requireLease() {
+    this.#ensureLeaseStable();
     if (this.#leaseId === null) {
       throw new Error(
         'Target session has no bound lease.'
@@ -392,6 +432,9 @@ export class ComToolDebugSession {
   #sessionId;
   #openInfo;
   #closed = false;
+  #closing = false;
+  #commands = 0;
+  #leaseId;
 
   constructor(targetSession, sessionId, openInfo = null) {
     if (!(targetSession instanceof ComToolTargetSession)) {
@@ -403,9 +446,11 @@ export class ComToolDebugSession {
       throw new TypeError('sessionId must be a non-empty string.');
     }
 
+    if (targetSession.leaseId === null) throw new Error('Debugger session requires a bound lease.');
     this.#targetSession = targetSession;
+    this.#leaseId = targetSession.leaseId;
     this.#sessionId = sessionId;
-    this.#openInfo = openInfo;
+    this.#openInfo = structuredClone(openInfo);
   }
 
   get sessionId() {
@@ -413,7 +458,7 @@ export class ComToolDebugSession {
   }
 
   get openInfo() {
-    return this.#openInfo;
+    return structuredClone(this.#openInfo);
   }
 
   get closed() {
@@ -426,21 +471,20 @@ export class ComToolDebugSession {
       throw new TypeError('command must be a non-empty string.');
     }
     validatePlainObject(input, 'input');
-    if (input.sessionId !== undefined || input.command !== undefined) {
+    if (Object.hasOwn(input, 'sessionId') || Object.hasOwn(input, 'command')) {
       throw new TypeError(
         'debugger command input must not override sessionId or command.'
       );
     }
 
-    return this.#targetSession.execute(
-      'debug.session.command',
-      {
-        sessionId: this.#sessionId,
-        command: command.trim(),
-        ...input
-      },
-      options
-    );
+    this.#commands++;
+    try {
+      return await this.#targetSession.execute(
+        'debug.session.command',
+        { ...input, sessionId: this.#sessionId, command: command.trim() },
+        { ...options, useLease: true }
+      );
+    } finally { this.#commands--; }
   }
 
   eval(source, input = {}, options = {}) {
@@ -518,20 +562,26 @@ export class ComToolDebugSession {
 
   async close(options = {}) {
     this.#ensureOpen();
-    const result = await this.#targetSession.execute(
-      'debug.session.close',
-      { sessionId: this.#sessionId },
-      options
-    );
-    if (result?.ok === true) {
-      this.#closed = true;
-    }
-    return result;
+    if (this.#commands !== 0) throw new Error('Debugger commands are in flight; await settlement before closing.');
+    this.#closing = true;
+    try {
+      const result = await this.#targetSession.execute(
+        'debug.session.close',
+        { sessionId: this.#sessionId },
+        { ...options, useLease: true }
+      );
+      if (result?.ok === true) this.#closed = true;
+      return result;
+    } finally { this.#closing = false; }
   }
 
   #ensureOpen() {
     if (this.#closed) {
       throw new Error('Debugger session is already closed.');
+    }
+    if (this.#closing) throw new Error('Debugger session close is in progress.');
+    if (this.#targetSession.leaseId !== this.#leaseId) {
+      throw new Error('Debugger session belongs to a different lease; refusing silent rebinding.');
     }
   }
 }
@@ -613,8 +663,9 @@ function mergePolicy(
     throw new TypeError('policy must be an object.');
   }
 
+  if (policy?.leaseId !== undefined) validateLeaseId(policy.leaseId);
   if (boundLeaseId === null) {
-    return policy;
+    return policy === undefined ? undefined : { ...policy };
   }
 
   if (

@@ -124,6 +124,117 @@ public sealed class IllustratorRetryBudgetTests
         });
     }
 
+    [Fact]
+    public void ExhaustedScopeCannotBeReplenishedByAnotherHelperOrExplicitOverride()
+    {
+        RunSta(() =>
+        {
+            using var scope = IllustratorComInterop.PushRetryBudget(10);
+            var attempts = 0;
+            var first = Assert.Throws<HostAdapterException>(() => IllustratorComInterop.RetryRead<int>(() =>
+            {
+                attempts++;
+                Thread.Sleep(30);
+                throw new COMException("busy", RpcECallRejected);
+            }));
+            Assert.Equal(1, attempts);
+            var second = Assert.Throws<HostAdapterException>(() => IllustratorComInterop.RetryRead<int>(() =>
+            {
+                attempts++;
+                throw new COMException("busy", RpcECallRejected);
+            }, TimeSpan.FromSeconds(10)));
+            Assert.Equal(2, attempts);
+            Assert.Equal("host_busy", second.Kind);
+            Assert.Equal(0, Assert.Single(second.Evidence!).Value.GetProperty("budgetMs").GetDouble());
+            Assert.Equal(1, Assert.Single(first.Evidence!).Value.GetProperty("attempts").GetInt32());
+            return true;
+        });
+    }
+
+    [Fact]
+    public void SuccessfulCallsDoNotSpendRetryAllowance()
+    {
+        RunSta(() =>
+        {
+            using var scope = IllustratorComInterop.PushRetryBudget(1000);
+            Assert.Equal(42, IllustratorComInterop.RetryRead(() => { Thread.Sleep(25); return 42; }));
+            var failure = Assert.Throws<HostAdapterException>(() =>
+                IllustratorComInterop.RetryRead<int>(() => throw new COMException("busy", RpcECallRejected), TimeSpan.Zero));
+            Assert.Equal(0, Assert.Single(failure.Evidence!).Value.GetProperty("budgetMs").GetDouble());
+            var calls = 0;
+            Assert.Equal(42, IllustratorComInterop.RetryRead(() =>
+            {
+                if (++calls == 1) throw new COMException("busy", RpcECallRejected);
+                return 42;
+            }));
+            Assert.Equal(2, calls);
+            return true;
+        });
+    }
+
+    [Fact]
+    public void AcceptedScriptConversionFailureCannotReplayScript()
+    {
+        RunSta(() =>
+        {
+            var app = new ConversionFaultApplication();
+            var error = Assert.Throws<HostAdapterException>(() =>
+                IllustratorComInterop.ExecuteJavaScript(app, "6*7", 1));
+            Assert.Equal(1, app.Calls);
+            Assert.Equal("script_result_conversion_failed", error.Kind);
+            Assert.Equal(ExecutionState.Ambiguous, error.Execution);
+            Assert.False(error.Retryable);
+            return true;
+        });
+    }
+
+    [Fact]
+    public void ReadTransportFailureIsNotMisreportedAsHostBusy()
+    {
+        var error = Assert.Throws<HostAdapterException>(() =>
+            IllustratorComInterop.RetryRead<int>(() => throw new COMException("RPC lost",
+                unchecked((int)0x800706BE)), TimeSpan.Zero));
+        Assert.Equal("host_read_transport_failed", error.Kind);
+        Assert.False(error.Retryable);
+        Assert.Equal(ExecutionState.Started, error.Execution);
+    }
+
+    [Fact]
+    public void ManagedExceptionAfterMethodEntryIsAmbiguousAndNeverRetried()
+    {
+        RunSta(() =>
+        {
+            var target = new ConversionFaultApplication();
+            var error = Assert.Throws<HostAdapterException>(() =>
+                IllustratorComInterop.InvokeMutationMethod(target, "Mutate", []));
+            Assert.Equal(1, target.Calls);
+            Assert.Equal("com_dispatch_failed", error.Kind);
+            Assert.Equal(ExecutionState.Ambiguous, error.Execution);
+            Assert.False(error.Retryable);
+            return true;
+        });
+    }
+
+    public sealed class ConversionFaultApplication
+    {
+        public int Calls { get; private set; }
+        public void Mutate()
+        {
+            Calls++;
+            throw new ArgumentException("failure from inside mutation");
+        }
+        public object DoJavaScript(string source, [Optional] object args, int mode)
+        {
+            Calls++;
+            return new ConversionFaultValue();
+        }
+    }
+
+    private sealed class ConversionFaultValue
+    {
+        public override string ToString() => throw new COMException("busy during conversion", RpcECallRejected);
+    }
+
     private static OperationRequest ScriptRequest(
         HostTargetIdentity identity,
         string id,

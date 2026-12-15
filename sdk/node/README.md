@@ -38,7 +38,11 @@ await client.close();
 
 `ComToolClient.execute(operation, input, options)` accepts arbitrary registered COMTool operations. `ComToolRunner.listOperations()` and `describeOperation(name)` query the live RuntimeHost-owned catalog, so an agent can discover the installed runtime's exact operation version, mutation class, target/lease requirements, execution scope, host binding, and mutation-resolution rule instead of trusting package docs or a stale checked-in registry. Target-specific support remains authoritative through `session.capabilities()` / `core.target.capabilities`; catalog membership and live target support are intentionally distinct facts.
 
-The client keeps one persistent stdio proxy alive and correlates concurrent responses by request ID. Completion order is intentionally independent of submission order: the proxy can dispatch overlapping requests over separate pooled runtime-pipe connections, allowing a control/recovery call to complete while another execution request remains blocked. The proxy itself admits bounded concurrent NDJSON requests and leases independent pooled runtime-pipe connections, so a later runtime-only control request is not head-of-line blocked behind a hung host execution.
+For context-efficient discovery, use `runner.searchOperations({ query: 'document save', host: 'illustrator', limit: 8 })`. Search ranks canonical names and checked-in example terms, returns only compact operation metadata, and supports deterministic pagination with `nextOffset`. Filters include `scope`, `requiresLease`, and `readOnly` (fixed read-only policy only). The result is catalog-only, not a guarantee of live target capability. Inspect `describeOperation(name)` and `operationExamples({ operation: name })` before dispatching unfamiliar operations.
+
+For a selected generation, `session.searchOperations(query)` returns a canonical result containing only compatible, supported host capabilities advertised for that generation. It uses the same ranking and pagination, not a client-side postfilter. Advertisement is not a guarantee of host responsiveness or authorization.
+
+Request envelopes are serialized before asynchronous transport admission so later caller mutation cannot change the submitted operation or correlation identity. The client keeps one persistent stdio proxy alive and correlates concurrent responses by request ID. Completion order is intentionally independent of submission order: the proxy can dispatch overlapping requests over separate pooled runtime-pipe connections, allowing a control/recovery call to complete while another execution request remains blocked. The proxy itself admits bounded concurrent NDJSON requests and leases independent pooled runtime-pipe connections, so a later runtime-only control request is not head-of-line blocked behind a hung host execution.
 
 It does not retry requests after bytes may have been submitted. Transport loss after submission is classified conservatively as ambiguous. `ComToolTransportError` preserves `submitted`, `requestId`, and `operation` for every in-flight request it rejects, including auto-generated IDs, so callers can inspect/reconcile the exact durable request instead of inventing a new mutation identity.
 
@@ -67,24 +71,27 @@ const session = await runner.openSession({ host: 'illustrator' });
 
 const snapshot = await session.snapshot();
 
-const lease = await session.acquireLease({ ttlMs: 300_000 });
+await session.acquireLease({ ttlMs: 300_000 });
 try {
   const test = await session.testEval({
     source: '6*7',
     expected: 42
   });
 
-  const future = await session.execute(
-    'plugin.future.debug.inspect',
-    { address: 0x1234 }
-  );
+  if (test.ambiguous || test.cleanupError || !test.operation) {
+    // Inspect the exact request/incident before releasing or retrying.
+    console.error('Inspect recovery state:', test.requestId, test.classification);
+  } else {
+    await session.releaseLease();
+  }
 } finally {
-  await session.releaseLease();
+  // Closing the client is not a lease release or mutation cancellation.
   await runner.close();
 }
 ```
-
 A bound lease is attached to generic target-session operations unless `useLease: false` is explicitly requested. Conflicting lease IDs are rejected locally. Session lease management is intentionally explicit: an ambiguous mutation does not cause automatic release, cancellation, reconciliation, or replay.
+
+Lease transitions must be awaited before issuing lease-bound work or rebinding. The session rejects lease acquisition, renewal, release, and binding changes while lease-bound requests or script orchestration remain in flight (`leaseBusy` exposes local transition or in-flight status). Unleased generic reads can still overlap a transition. `useLease: false` cannot accompany an explicit policy lease, and lease-required convenience methods always use the bound lease. Debugger handles are pinned to their original lease and reject close/command races. Target descriptors returned by the session are defensive snapshots. Finish in-flight mutations and inspect ambiguous outcomes before explicitly releasing a lease. The thin mutation helpers `comSet(path, value, options)` and `comCall(path, args, options)` require a bound lease and submit exactly one canonical operation.
 
 Current thin read conveniences are `status()`, `snapshot()`, `capabilities()`, `comGet()`, and `comCallRead()`. `pluginMessage(plugin, selector, input)` is the thin native plug-in RPC convenience: it requires an explicitly bound lease and delegates one `plugin.message` request to RuntimeHost; it does not load a plug-in, speak Illustrator COM, or retry a submitted call from Node. `runFile()`, `runEval()`, `testFile()`, and `testEval()` reuse the same bound target and lease. `refreshTarget()` re-reads the exact strong target ID and rejects silent process-generation substitution.
 
@@ -110,8 +117,27 @@ Runtime-owned large-result artifacts are retrieved by opaque ID only.
 performs one explicitly bounded protocol read, and `readArtifactAll()` pages
 the artifact in at most 512 KiB chunks, pins the descriptor across every page,
 reassembles in order, and verifies the final SHA-256 before returning the bytes.
-This runtime artifact surface is separate from the optional local JSON run-log
-files produced by `writeArtifact()` / `artifactDir`.
+The SDK assembles pages into one preallocated destination buffer and validates canonical base64 plus the pinned SHA-256. This runtime artifact surface is separate from the optional local JSON run-log
+files produced by `writeArtifact()` / `artifactDir`. Local run-log filenames include a digest of the exact request ID to avoid sanitization and case-folding collisions. Use the returned `artifactPath` rather than guessing the filename. A local persistence failure is reported separately as `artifactError`; it never changes the execution classification or justifies replay.
+
+## Durable sequential workflows
+
+Supply a stable, caller-owned job ID before submission; recover a lost submit response by observing that same ID, not by starting another job. The runtime owns the workflow lease independently of any SDK target session.
+
+```js
+const jobId = 'health-check-001';
+const submitted = await runner.submitWorkflow(jobId, {
+  targetLease: false,
+  onError: 'stop',
+  steps: [{ id: 'health', operation: 'core.runtime.health', input: null }]
+});
+if (submitted.ok) {
+  const observed = await runner.waitForWorkflow(jobId, { timeoutMs: 30_000 });
+  console.log(observed.outcome, observed.snapshot?.status);
+}
+```
+
+`getWorkflow(jobId)` defaults to compact status and step counts; use `{ view: 'full' }` for complete evidence (large results may be artifact-backed). `cancelWorkflow` and `resumeWorkflow` require the exact observed revision; neither automatically retries. Polling timeout/abort stops only observation, not the durable job. A settled observation can indicate interrupted, failed, or reconciliation-required state, not just success. Same-target host execution remains sequential.
 
 ## Local CI / real-engine runtime ownership
 

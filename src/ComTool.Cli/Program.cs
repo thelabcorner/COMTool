@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Text.Json;
 using ComTool.Protocol;
 using ComTool.Runtime;
@@ -49,6 +49,7 @@ internal static class Program
                     requiresTarget: false,
                     pipeName: ParseOption(args, "--pipe")),
                 "agent-guide" => RunAgentGuide(args),
+                "operations-search" => RunOperationSearch(args),
                 "probe" => RunAdobeProbe(args),
                 "incidents" => RunRuntimeOperation(
                     "core.incidents.list",
@@ -214,7 +215,7 @@ internal static class Program
                 "ComTool.Cli.exe health",
                 "ComTool.Cli.exe probe",
                 "ComTool.Cli.exe targets",
-                "core.operations.list",
+                "ComTool.Cli.exe operations-search --query <intent>",
                 "core.target.capabilities"
             },
             content = includeContent
@@ -227,6 +228,37 @@ internal static class Program
                 : null
         }, JsonOptions));
         return 0;
+    }
+
+    private static int RunOperationSearch(string[] args)
+    {
+        var input = new Dictionary<string, object>();
+        if (ParseOption(args, "--query") is { } query) input["query"] = query;
+        if (ParseOption(args, "--host") is { } host) input["host"] = host;
+        if (ParseOption(args, "--scope") is { } scope) input["scope"] = scope;
+        if (ParseIntOption(args, "--limit") is { } limit) input["limit"] = limit;
+        if (ParseIntOption(args, "--offset") is { } offset) input["offset"] = offset;
+        if (HasFlag(args, "--read-only")) input["readOnly"] = true;
+        if (HasFlag(args, "--requires-lease")) input["requiresLease"] = true;
+        if (HasFlag(args, "--no-lease"))
+        {
+            if (input.ContainsKey("requiresLease"))
+                throw new ArgumentException("--requires-lease and --no-lease are mutually exclusive.");
+            input["requiresLease"] = false;
+        }
+
+        var targetId = ParseTarget(args);
+        var leaseId = ParseOption(args, "--lease");
+        if (HasFlag(args, "--target") && string.IsNullOrWhiteSpace(targetId))
+            throw new ArgumentException("--target requires an exact target id.");
+        if (targetId is null && leaseId is not null)
+            throw new ArgumentException("--lease requires --target for operation search.");
+        return RunRuntimeOperation(
+            targetId is null ? OperationSearch.OperationName : OperationSearch.TargetOperationName,
+            requestedTargetId: targetId, requestedHost: ParseOption(args, "--host"),
+            requiresTarget: targetId is not null,
+            input: JsonSerializer.SerializeToElement(input, JsonOptions),
+            leaseId: leaseId, pipeName: ParseOption(args, "--pipe"));
     }
 
     private static int RunAdobeProbe(string[] args)
@@ -1227,6 +1259,7 @@ internal static class Program
             {
                 "health [--pipe <name>]",
                 "agent-guide [--content]",
+                "operations-search [--query <text>] [--host <host>] [--scope <runtime|host>] [--read-only] [--requires-lease | --no-lease] [--limit <1-32>] [--offset <n>] [--target <id> [--lease <id>]] [--pipe <name>]",
                 "probe [--host <adobe-host>] [--detected-only] [--pipe <name>]",
                 "incidents [--pipe <name>]",
                 "artifact-describe --artifact-id <id> [--pipe <name>]",

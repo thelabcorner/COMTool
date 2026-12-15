@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using ComTool.Protocol;
 
 namespace ComTool.Runtime.Ipc;
@@ -22,10 +21,11 @@ public sealed class RuntimePipeClientPool : IAsyncDisposable
     private readonly TimeSpan _connectTimeout;
     private readonly int _maxIdleClients;
     private readonly bool _selfHeal;
-    private readonly ConcurrentBag<RuntimePipeClient> _idle = [];
-
-    private int _idleCount;
-    private int _disposed;
+    // Lock only ownership bookkeeping, never connection I/O or disposal.
+    private readonly object _idleGate = new();
+    private readonly Stack<RuntimePipeClient> _idle = new();
+    private long _generation;
+    private bool _disposed;
 
     private RuntimePipeClientPool(
         string pipeName,
@@ -38,8 +38,7 @@ public sealed class RuntimePipeClientPool : IAsyncDisposable
         _connectTimeout = connectTimeout;
         _maxIdleClients = maxIdleClients;
         _selfHeal = selfHeal;
-        _idle.Add(initialClient);
-        _idleCount = 1;
+        _idle.Push(initialClient);
     }
 
     public static async Task<RuntimePipeClientPool> ConnectAsync(
@@ -90,18 +89,18 @@ public sealed class RuntimePipeClientPool : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        ThrowIfDisposed();
-
-        RuntimePipeClient? client = null;
+        RuntimePipeClient? client;
+        long generation;
+        lock (_idleGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            generation = _generation;
+            _idle.TryPop(out client);
+        }
 
         try
         {
-            if (_idle.TryTake(out client))
-            {
-                Interlocked.Decrement(
-                    ref _idleCount);
-            }
-            else
+            if (client is null)
             {
                 client = await RuntimePipeClient
                     .ConnectAsync(
@@ -118,8 +117,7 @@ public sealed class RuntimePipeClientPool : IAsyncDisposable
                     cancellationToken)
                 .ConfigureAwait(false);
 
-            if (Volatile.Read(ref _disposed) == 0 &&
-                TryReturn(client))
+            if (TryReturn(client, generation))
             {
                 client = null;
             }
@@ -132,7 +130,7 @@ public sealed class RuntimePipeClientPool : IAsyncDisposable
             // Drop every idle handle from the same runtime generation so the
             // next independent request connects fresh instead of walking a
             // pool full of broken pipes one failure at a time.
-            await InvalidateIdleAsync().ConfigureAwait(false);
+            await InvalidateIdleAsync(generation).ConfigureAwait(false);
             throw;
         }
         finally
@@ -148,55 +146,46 @@ public sealed class RuntimePipeClientPool : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(
-                ref _disposed,
-                1) != 0)
-            return;
-
-        while (_idle.TryTake(out var client))
+        RuntimePipeClient[] retired;
+        lock (_idleGate)
         {
-            Interlocked.Decrement(
-                ref _idleCount);
-
-            await client
-                .DisposeAsync()
-                .ConfigureAwait(false);
+            if (_disposed) return;
+            _disposed = true;
+            retired = _idle.ToArray();
+            _idle.Clear();
         }
+
+        foreach (var client in retired)
+            await client.DisposeAsync().ConfigureAwait(false);
     }
 
-    private bool TryReturn(
-        RuntimePipeClient client)
+    private bool TryReturn(RuntimePipeClient client, long generation)
     {
-        var count =
-            Interlocked.Increment(
-                ref _idleCount);
-
-        if (count > _maxIdleClients ||
-            Volatile.Read(ref _disposed) != 0)
+        lock (_idleGate)
         {
-            Interlocked.Decrement(
-                ref _idleCount);
-            return false;
-        }
+            if (_disposed || generation != _generation ||
+                _idle.Count >= _maxIdleClients)
+                return false;
 
-        _idle.Add(client);
-        return true;
+            _idle.Push(client);
+            return true;
+        }
     }
 
-    private async Task InvalidateIdleAsync()
+    private async Task InvalidateIdleAsync(long generation)
     {
-        while (_idle.TryTake(out var client))
+        RuntimePipeClient[] retired;
+        lock (_idleGate)
         {
-            Interlocked.Decrement(
-                ref _idleCount);
-            await client
-                .DisposeAsync()
-                .ConfigureAwait(false);
+            // A late failure from an already retired generation must not
+            // invalidate fresh connections established after its replacement.
+            if (_disposed || generation != _generation) return;
+            _generation++;
+            retired = _idle.ToArray();
+            _idle.Clear();
         }
-    }
 
-    private void ThrowIfDisposed() =>
-        ObjectDisposedException.ThrowIf(
-            Volatile.Read(ref _disposed) != 0,
-            this);
+        foreach (var client in retired)
+            await client.DisposeAsync().ConfigureAwait(false);
+    }
 }

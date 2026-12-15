@@ -261,6 +261,39 @@ public sealed class RuntimeStateLayoutTests : IDisposable
     }
 
     [Fact]
+    public async Task RuntimeSearchIsRoutedWithoutHostDiscovery()
+    {
+        await using var runtime = new RuntimeSupervisor(
+            ["illustrator"],
+            new WorkerBrokerOptions { WorkerExecutablePath = Path.Combine(_root, "unused-worker.exe") },
+            _root);
+        using var input = JsonDocument.Parse("""{"query":"script.eval","limit":1}""");
+        var result = await runtime.ExecuteAsync(new OperationRequest
+        {
+            ProtocolVersion = ProtocolVersion.Current, Id = "search-runtime",
+            Operation = "core.operations.search", Input = input.RootElement.Clone()
+        });
+        Assert.True(result.Ok, result.Error?.Message);
+        Assert.Equal("script.eval", result.Result!.Value!.Value.GetProperty("operations")[0].GetProperty("name").GetString());
+        Assert.NotNull(result.Timing);
+    }
+
+    [Fact]
+    public async Task TargetOperationSearchRejectsMissingTargetBeforeDiscovery()
+    {
+        await using var runtime = new RuntimeSupervisor(["illustrator"],
+            new WorkerBrokerOptions { WorkerExecutablePath = Path.Combine(_root, "unused-worker.exe") }, _root);
+        var result = await runtime.ExecuteAsync(new OperationRequest
+        {
+            ProtocolVersion = ProtocolVersion.Current, Id = "target-search-no-target",
+            Operation = "core.target.operations.search", Input = JsonSerializer.SerializeToElement(new { })
+        });
+        Assert.False(result.Ok);
+        Assert.Equal("target_required", result.Error?.Kind);
+        Assert.Equal(ExecutionState.NotStarted, result.Error?.Execution);
+    }
+
+    [Fact]
     public async Task RuntimeOperationDescribeRejectsUnknownNameWithoutHostDiscovery()
     {
         await using var runtime = new RuntimeSupervisor(
@@ -440,8 +473,11 @@ public sealed class RuntimeStateLayoutTests : IDisposable
 
     private static string ResolveTestWorkerExecutable()
     {
+        var configuration = new DirectoryInfo(AppContext.BaseDirectory).Parent?.Name ?? "Debug";
         var candidates = new[]
         {
+            Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+                "src", "ComTool.Worker", "bin", configuration, "net10.0-windows", "ComTool.Worker.exe")),
             Path.GetFullPath(
                 Path.Combine(
                     AppContext.BaseDirectory,

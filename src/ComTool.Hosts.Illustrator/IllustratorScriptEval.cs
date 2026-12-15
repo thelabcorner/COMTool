@@ -61,8 +61,11 @@ internal static class IllustratorScriptEval
             "resultMode"
         };
 
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         foreach (var property in input.EnumerateObject())
         {
+            if (!seen.Add(property.Name))
+                throw new ArgumentException($"Duplicate script.eval input field '{property.Name}'.");
             if (!allowed.Contains(property.Name))
                 throw new ArgumentException(
                     $"Unknown script.eval input field '{property.Name}'.");
@@ -209,6 +212,45 @@ internal static class IllustratorScriptEval
         return ParseEnvelope(raw, wrapped);
     }
 
+    // The exact missing-codec sentinel is emitted before entering the
+    // generated body. Only that sentinel permits a second submission.
+    // All other malformed post-dispatch responses are ambiguous.
+    internal static string ExecuteDocumentMutation(
+        object appObject,
+        string body,
+        Func<object, string, int, string> executeScript)
+    {
+        var wrapped = BuildDocumentMutationWrapper(body);
+        var raw = executeScript(appObject, wrapped, NeverShowDebugger);
+        if (IsEsonMissingEnvelope(raw))
+        {
+            EnsureEsonInstalled(appObject, executeScript);
+            raw = executeScript(appObject, wrapped, NeverShowDebugger);
+            if (IsEsonMissingEnvelope(raw))
+                throw new HostAdapterException("eson_bootstrap_failed",
+                    "Illustrator did not retain the ESON runtime after bootstrap.",
+                    retryable: false, ExecutionState.NotStarted);
+        }
+        try
+        {
+            using var json = JsonDocument.Parse(raw);
+            var root = json.RootElement;
+            if (root.ValueKind == JsonValueKind.Object &&
+                root.TryGetProperty("ok", out var ok) &&
+                ok.ValueKind is JsonValueKind.True or JsonValueKind.False &&
+                (!ok.GetBoolean() || root.TryGetProperty("document", out _)))
+            {
+                var seen = new HashSet<string>(StringComparer.Ordinal);
+                if (root.EnumerateObject().All(p => seen.Add(p.Name)))
+                    return raw;
+            }
+        }
+        catch (JsonException) { }
+        throw new HostAdapterException("document_mutation_transport_invalid",
+            "Illustrator returned a malformed document mutation envelope.",
+            retryable: false, ExecutionState.Ambiguous);
+    }
+
     private static void EnsureEsonInstalled(
         object appObject,
         Func<object, string, int, string> executeScript)
@@ -232,7 +274,8 @@ internal static class IllustratorScriptEval
                 ex.Retryable,
                 ExecutionState.NotStarted,
                 ex.HResultCode,
-                ex);
+                ex,
+                ex.Evidence);
         }
 
         if (!string.Equals(
@@ -504,6 +547,11 @@ internal static class IllustratorScriptEval
         string raw,
         ScriptWrapper wrapper)
     {
+        if (string.IsNullOrWhiteSpace(raw))
+            throw new HostAdapterException("script_transport_invalid",
+                "Illustrator returned an empty script transport envelope.",
+                retryable: false, ExecutionState.Ambiguous);
+
         JsonDocument document;
         try
         {
@@ -532,6 +580,15 @@ internal static class IllustratorScriptEval
                     "Illustrator returned a malformed script transport envelope.",
                     retryable: false,
                     ExecutionState.Ambiguous);
+            }
+
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var property in root.EnumerateObject())
+            {
+                if (!seen.Add(property.Name))
+                    throw new HostAdapterException("script_transport_invalid",
+                        "Illustrator returned duplicate script envelope fields.",
+                        retryable: false, ExecutionState.Ambiguous);
             }
 
             if (ok.GetBoolean())
@@ -563,6 +620,11 @@ internal static class IllustratorScriptEval
 
                     resultPresent = resultPresentElement.GetBoolean();
                 }
+
+                if (!resultPresent && result.ValueKind != JsonValueKind.Null)
+                    throw new HostAdapterException("script_transport_invalid",
+                        "Script envelope reported no result but contained a non-null value.",
+                        retryable: false, ExecutionState.Ambiguous);
 
                 return new ScriptEvalOutcome(
                     true,

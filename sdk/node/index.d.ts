@@ -83,6 +83,45 @@ export interface OperationDescriptor {
   };
 }
 
+export interface OperationSearchQuery {
+  query?: string;
+  host?: string;
+  scope?: 'runtime' | 'host';
+  readOnly?: boolean;
+  requiresLease?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface OperationSearchHit extends OperationDescriptor {
+  summary: string | null;
+  exampleCount: number;
+}
+
+export interface OperationSearchResult {
+  total: number;
+  count: number;
+  offset: number;
+  limit: number;
+  nextOffset: number | null;
+  catalogOnly: true;
+  target?: null;
+  operations: OperationSearchHit[];
+}
+
+export interface TargetOperationSearchResult extends Omit<OperationSearchResult, 'catalogOnly' | 'target'> {
+  catalogOnly: false;
+  target: TargetRef;
+}
+
+export interface TargetCapabilitiesResult {
+  target: TargetRef;
+  capabilities: CapabilityDescriptor[];
+  runtimeState: RuntimeTargetState;
+  lease?: Record<string, unknown> | null;
+  activeIncident?: unknown;
+}
+
 export interface ScriptCodecStatusResult {
   codec: 'eson' | string;
   optional: boolean;
@@ -460,6 +499,49 @@ export interface RequestWaitOptions {
   responseTimeoutMs?: number;
 }
 
+export type WorkflowStatus = 'queued' | 'running' | 'interrupted' | 'completed' |
+  'completed_with_errors' | 'failed' | 'reconciliation_required' | 'cancelled';
+
+export interface WorkflowDefinition {
+  onError: 'stop' | 'continue';
+  targetLease?: boolean;
+  steps: Array<{
+    id: string;
+    operation: string;
+    input: unknown;
+    preconditions?: unknown[] | null;
+    postconditions?: unknown[] | null;
+  }>;
+}
+
+export interface WorkflowSummary {
+  view: 'summary';
+  jobId: string;
+  target?: TargetRef | null;
+  status: WorkflowStatus;
+  currentStepIndex: number;
+  stepCount: number;
+  revision: number;
+  cancellationRequested: boolean;
+  createdAt: string;
+  updatedAt: string;
+  errorKind?: string | null;
+  stepCounts: Record<string, number>;
+  currentStep?: {
+    id: string;
+    requestId: string;
+    operation: string;
+    status: string;
+    errorKind?: string | null;
+    execution?: ExecutionState | null;
+  } | null;
+}
+
+export type WorkflowWaitResult =
+  | { outcome: 'settled'; jobId: string; snapshot: WorkflowSummary }
+  | { outcome: 'timeout'; jobId: string; snapshot: WorkflowSummary | null }
+  | { outcome: 'observation_failed'; jobId: string; snapshot: WorkflowSummary | null; operation: OperationResult };
+
 export interface RuntimeOperationOptions extends RequestWaitOptions {
   id?: string;
 }
@@ -583,6 +665,7 @@ export interface RunResult<T = unknown> {
   error?: Record<string, unknown> | null;
   recovery: RunRecoveryDescriptor;
   artifactPath?: string;
+  artifactError?: Record<string, unknown>;
   test?: {
     passed: boolean;
     [key: string]: unknown;
@@ -674,6 +757,7 @@ export class ComToolTargetSession {
   readonly target: TargetDescriptor;
   readonly identity: TargetIdentity | null;
   readonly leaseId: string | null;
+  readonly leaseBusy: boolean;
   bindLease(leaseId: string): this;
   unbindLease(): this;
   refreshTarget(options?: { refresh?: boolean }): Promise<TargetDescriptor>;
@@ -698,7 +782,8 @@ export class ComToolTargetSession {
   ): Promise<OperationResult<T>>;
   capabilities(
     options?: SessionExecuteOptions
-  ): Promise<OperationResult<CapabilityDescriptor[]>>;
+  ): Promise<OperationResult<TargetCapabilitiesResult>>;
+  searchOperations(query?: OperationSearchQuery, options?: SessionExecuteOptions): Promise<OperationResult<TargetOperationSearchResult>>;
   scriptCodecStatus(
     options?: SessionExecuteOptions
   ): Promise<OperationResult<ScriptCodecStatusResult>>;
@@ -711,6 +796,8 @@ export class ComToolTargetSession {
     args?: unknown[],
     options?: SessionExecuteOptions
   ): Promise<OperationResult<T>>;
+  comSet<T = unknown>(path: string, value: unknown, options?: SessionExecuteOptions): Promise<OperationResult<T>>;
+  comCall<T = unknown>(path: string, args?: unknown[], options?: SessionExecuteOptions): Promise<OperationResult<T>>;
   pluginMessage(
     plugin: string,
     selector: string,
@@ -875,11 +962,19 @@ export class ComToolRunner {
   readonly client: ComToolClient;
   close(): Promise<void>;
   listOperations(): Promise<OperationDescriptor[]>;
+  searchOperations(query?: OperationSearchQuery, options?: RequestWaitOptions & { id?: string }): Promise<OperationSearchResult>;
   describeOperation(name: string): Promise<OperationDescriptor>;
   operationExamples(
     query?: OperationExamplesQuery,
     options?: RuntimeOperationOptions
   ): Promise<OperationExamplesResult | undefined>;
+  submitWorkflow(jobId: string, definition: WorkflowDefinition,
+    options?: RequestWaitOptions & { target?: TargetRef }): Promise<OperationResult>;
+  getWorkflow(jobId: string, options?: RuntimeOperationOptions & { view?: 'summary' }): Promise<OperationResult<WorkflowSummary>>;
+  getWorkflow(jobId: string, options: RuntimeOperationOptions & { view: 'full' }): Promise<OperationResult>;
+  cancelWorkflow(jobId: string, expectedRevision: number, options?: RuntimeOperationOptions): Promise<OperationResult>;
+  resumeWorkflow(jobId: string, expectedRevision: number, options?: RuntimeOperationOptions): Promise<OperationResult>;
+  waitForWorkflow(jobId: string, options?: RequestWaitOptions & { timeoutMs?: number; pollIntervalMs?: number }): Promise<WorkflowWaitResult>;
   knowledgeDescribe(
     options?: RuntimeOperationOptions
   ): Promise<KnowledgeDescribeResult | undefined>;

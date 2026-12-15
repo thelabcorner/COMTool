@@ -187,11 +187,14 @@ public sealed class WorkerHostLaunchExecutor : IHostLaunchExecutor
             {
                 commandCts.CancelAfter(commandTimeout);
 
-                await framed.WriteAsync(
-                        BrokerJson.Serialize(command),
-                        commandCts.Token)
-                    .ConfigureAwait(false);
+                var payload = BrokerJson.Serialize(command);
+                if (payload.Length > framed.MaxFrameBytes)
+                    throw new InvalidDataException("Launch request exceeds the frame limit.");
+                commandCts.Token.ThrowIfCancellationRequested();
+                // A partially written launch frame may have reached the worker.
                 commandDispatched = true;
+                await framed.WriteAsync(payload, commandCts.Token)
+                    .ConfigureAwait(false);
 
                 using var responseFrame = await framed
                     .ReadAsync(commandCts.Token)
@@ -241,10 +244,16 @@ public sealed class WorkerHostLaunchExecutor : IHostLaunchExecutor
                 await TerminateOwnedWorkerAsync(process).ConfigureAwait(false);
             throw;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex)
         {
             if (process is not null)
                 await TerminateOwnedWorkerAsync(process).ConfigureAwait(false);
+            if (commandDispatched)
+                throw new HostLaunchException(
+                    "launch_worker_cancelled_after_dispatch",
+                    "Launch was interrupted after dispatch began; the host may have launched.",
+                    retryable: false, ComTool.Protocol.ExecutionState.Ambiguous,
+                    ex.HResult, ex);
             throw;
         }
         catch (Exception ex)
@@ -267,6 +276,7 @@ public sealed class WorkerHostLaunchExecutor : IHostLaunchExecutor
             if (framed is not null)
                 await framed.DisposeAsync().ConfigureAwait(false);
 
+            WorkerProcessStartup.CloseDiagnostics(process);
             process?.Dispose();
         }
     }

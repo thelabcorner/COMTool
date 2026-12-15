@@ -120,7 +120,7 @@ target unavailable
 
 Retry policy is keyed to typed error classes/HRESULTs, not generic exception retry.
 
-Backoff must be bounded by a real retry budget.
+Backoff must be bounded by a real retry budget. The Illustrator worker shares one allowance across the operation's retryable failed attempts and backoff; helper calls cannot replenish it. Initial calls remain permitted after exhaustion, but no new retry is admitted. Successful call time is controlled separately by the worker watchdog.
 
 ---
 

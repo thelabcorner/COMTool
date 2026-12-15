@@ -12,8 +12,10 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 
 import {
+  classifyOperationResult,
   ComToolClient,
   ComToolRunner,
+  ComToolTargetSession,
   ComToolTransportError,
   resolveLocalComToolLayout,
   terminateHostGeneration,
@@ -1130,4 +1132,364 @@ test('target debugger session remains pure orchestration over target-bound gener
   } finally {
     await runner.close();
   }
+});
+
+test('target session fences lease transitions and protects generation identity', async () => {
+  const descriptor = {
+    target: { host: 'illustrator', id: 'illustrator:original' },
+    identity: { processId: 7, processStartedAt: '2026-01-01T00:00:00Z' },
+    running: true
+  };
+  let settleAcquire;
+  let settleRelease;
+  let acquisitionCount = 0;
+  const sent = [];
+  const runner = {
+    client: { execute: async (...args) => { sent.push(args); return { ok: true }; } },
+    acquireLease: () => {
+      acquisitionCount++;
+      return new Promise(resolve => { settleAcquire = resolve; });
+    },
+    releaseLease: () => new Promise(resolve => { settleRelease = resolve; }),
+    renewLease: async () => ({ id: 'different' })
+  };
+  const session = new ComToolTargetSession(runner, descriptor);
+  descriptor.target.id = 'mutated';
+  session.target.target.id = 'mutated-again';
+  session.identity.processId = 9;
+  assert.equal(session.target.target.id, 'illustrator:original');
+  assert.equal(session.identity.processId, 7);
+  const acquiring = session.acquireLease();
+  await assert.rejects(session.acquireLease(), /transition is in progress/);
+  assert.throws(() => session.bindLease('other'), /transition is in progress/);
+  await assert.rejects(session.execute('com.get', { path: 'Version' }), /transition is in progress/);
+  await session.execute('com.get', { path: 'Version' }, { useLease: false });
+  assert.equal(acquisitionCount, 1);
+  settleAcquire({ id: 'lease-one' });
+  await acquiring;
+  await assert.rejects(session.renewLease(), /different lease identity/);
+  assert.equal(session.leaseId, 'lease-one');
+  assert.throws(() => session.bindLease('other'), /Unbind or release/);
+  const releasing = session.releaseLease();
+  assert.throws(() => session.unbindLease(), /transition is in progress/);
+  await assert.rejects(session.comCall('Document.Save'), /transition is in progress/);
+  settleRelease({ ok: true });
+  await releasing;
+  assert.equal(session.leaseId, null);
+  await assert.rejects(session.comSet('Name', 'x'), /no bound lease/);
+  assert.equal(sent.length, 1);
+});
+
+test('target session typed COM mutations use exact operation and bound lease', async () => {
+  const sent = [];
+  const session = new ComToolTargetSession({
+    client: { execute: async (...args) => { sent.push(args); return { ok: true }; } }
+  }, {
+    target: { host: 'illustrator', id: 'illustrator:original' },
+    identity: { processId: 7, processStartedAt: '2026-01-01T00:00:00Z' }
+  }, { leaseId: 'lease-one' });
+  await session.comSet('ActiveDocument.Name', null, { id: 'set-1', useLease: false });
+  await session.comCall('ActiveDocument.Save', [], { id: 'call-1' });
+  assert.equal(sent[0][0], 'com.set');
+  assert.deepEqual(sent[0][1], { path: 'ActiveDocument.Name', value: null });
+  assert.equal(sent[0][2].policy.leaseId, 'lease-one');
+  assert.equal(sent[1][0], 'com.call');
+  assert.equal(sent[1][2].id, 'call-1');
+  await assert.rejects(session.comSet('Name', undefined), /value must be provided/);
+  await assert.rejects(session.comCall('Save', {}), /args must be an array/);
+  await assert.rejects(session.comCall('Save', [], { policy: { leaseId: 'wrong' } }), /conflicts/);
+  assert.equal(sent.length, 2);
+});
+test('operation search discovers compact catalog pages and rejects malformed metadata', async () => {
+  const runner = new ComToolRunner({ client: createClient() });
+  try {
+    const page = await runner.searchOperations({ query: 'script eval', limit: 4 });
+    assert.equal(page.catalogOnly, true);
+    assert.equal(page.limit, 4);
+    assert.equal(page.operations[0].name, 'script.eval');
+    assert.equal(page.operations[0].requiresLease, true);
+    await assert.rejects(runner.searchOperations({ query: 'malformed' }), /malformed operation search/);
+  } finally { await runner.close(); }
+});
+test('artifact persistence failure preserves confirmed and ambiguous execution truth', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'comtool-v2-evidence-'));
+  const notDirectory = join(directory, 'not-a-directory');
+  const script = join(directory, 'ambiguous.jsx');
+  await writeFile(notDirectory, 'file');
+  await writeFile(script, '42;');
+  const runner = new ComToolRunner({ client: createClient(), onEvent(event) {
+    if (event.event === 'runner.script.finished') throw new Error('diagnostic observer failed');
+    return Promise.reject(new Error('async diagnostic observer failed'));
+  } });
+  try {
+    const completed = await runner.runEval({ source: '6*7', artifactDir: notDirectory });
+    assert.equal(completed.classification, 'completed');
+    assert.equal(completed.exitCode, 0);
+    assert.equal(completed.value, 42);
+    assert.equal(completed.lease.retained, false);
+    assert.ok(completed.artifactError?.message);
+    assert.equal(completed.artifactPath, undefined);
+
+    const ambiguous = await runner.runFile({ path: script, artifactDir: notDirectory });
+    assert.equal(ambiguous.classification, 'ambiguous');
+    assert.equal(ambiguous.exitCode, 2);
+    assert.equal(ambiguous.lease.retained, true);
+    assert.equal(ambiguous.recovery.available, true);
+    assert.equal(ambiguous.operation.id, ambiguous.requestId);
+    assert.ok(ambiguous.artifactError?.message);
+
+    const tested = await runner.testEval({ source: '6*7', expected: 42, artifactDir: notDirectory });
+    assert.equal(tested.verdict, 'passed');
+    assert.ok(tested.artifactError?.message);
+  } finally {
+    await runner.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('local artifact paths distinguish sanitized and case-folded IDs; concurrent writes settle', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'comtool-v2-evidence-'));
+  const runner = new ComToolRunner({ client: createClient() });
+  try {
+    const ids = ['same:id', 'same/id', 'Same/id', 'CON', 'same:id'];
+    const paths = await Promise.all(ids.map(id => runner.writeArtifact(directory, id, { id })));
+    assert.equal(new Set(paths.map(path => path.toLowerCase())).size, 4);
+    assert.equal(paths[0], paths[4]);
+    for (let i = 0; i < ids.length; i++) {
+      assert.equal(JSON.parse(await readFile(paths[i], 'utf8')).id, ids[i]);
+    }
+  } finally {
+    await runner.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('artifact paging rejects noncanonical encoding and returns exact bytes', async () => {
+  const runner = new ComToolRunner({ client: createClient() });
+  try {
+    const result = await runner.readArtifactAll('art_fake', { chunkBytes: 5 });
+    assert.equal(result.content.toString(), 'artifact-content-paged');
+    await assert.rejects(runner.readArtifactAll('art_bad_encoding', { chunkBytes: 5 }),
+      /canonical base64|decoded to/);
+  } finally { await runner.close(); }
+});
+
+test('session target search preserves exact target and bound lease on the canonical operation', async () => {
+  const runner = new ComToolRunner({ client: createClient() });
+  try {
+    const session = await runner.openSession();
+    const lease = await session.acquireLease();
+    const execute = runner.client.execute.bind(runner.client);
+    runner.client.execute = (operation, input, options) => {
+      if (operation === 'core.target.operations.search') assert.equal(options.policy.leaseId, lease.id);
+      return execute(operation, input, options);
+    };
+    const result = await session.searchOperations({ query: 'script eval', limit: 1 });
+    assert.equal(result.operation, 'core.target.operations.search');
+    const page = unwrapProtocolValue(result.result);
+    assert.equal(page.catalogOnly, false);
+    assert.deepEqual(page.target, session.target.target);
+    assert.equal(page.operations[0].name, 'script.eval');
+    await session.releaseLease();
+  } finally { await runner.close(); }
+});
+test('session fences lifecycle transitions until all leased requests settle', async () => {
+  const descriptor = {
+    target: { host: 'illustrator', id: 'illustrator:fixture' },
+    identity: { processId: 7, processStartedAt: '2026-01-01T00:00:00Z' }
+  };
+  const pending = [];
+  const runner = {
+    client: { execute: (operation, input, options) => {
+      if (!options.policy?.leaseId) return Promise.resolve({ ok: true });
+      return new Promise((resolve, reject) => pending.push({ resolve, reject, operation, options }));
+    } },
+    releaseLease: async () => ({ ok: true }),
+    renewLease: async () => ({ id: 'lease-one' })
+  };
+  const session = new ComToolTargetSession(runner, descriptor, { leaseId: 'lease-one' });
+  const first = session.comSet('Name', 'new');
+  const second = session.comCall('Save');
+  assert.equal(session.leaseBusy, true);
+  await assert.rejects(session.releaseLease(), /in flight/);
+  await assert.rejects(session.renewLease(), /in flight/);
+  assert.throws(() => session.unbindLease(), /in flight/);
+  await assert.rejects(session.execute('com.get', {}, {
+    useLease: false, policy: { leaseId: 'lease-one' }
+  }), /cannot be combined/);
+  await session.execute('com.get', {}, { useLease: false });
+  pending[0].resolve({ ok: true });
+  await first;
+  assert.equal(session.leaseBusy, true);
+  pending[1].reject(new Error('transport lost'));
+  await assert.rejects(second, /transport lost/);
+  assert.equal(session.leaseBusy, false);
+  await session.releaseLease();
+  assert.equal(session.leaseId, null);
+});
+
+test('script orchestration fences implicit lease acquisition and cleans up its local guard', async () => {
+  let finish;
+  const session = new ComToolTargetSession({
+    client: { execute: async () => ({ ok: true }) },
+    runEval: options => new Promise(resolve => { finish = () => resolve(options); }),
+    acquireLease: async () => ({ id: 'lease-one' })
+  }, {
+    target: { host: 'illustrator', id: 'illustrator:fixture' },
+    identity: { processId: 7, processStartedAt: '2026-01-01T00:00:00Z' }
+  });
+  const run = session.runEval({ source: '6*7' });
+  await assert.rejects(session.acquireLease(), /in flight/);
+  assert.throws(() => session.bindLease('other'), /in flight/);
+  finish();
+  await run;
+  assert.equal(session.leaseBusy, false);
+  await session.acquireLease();
+  assert.equal(session.leaseId, 'lease-one');
+});
+
+test('lease-required helpers cannot bypass bound policy and debugger handles cannot rebind', async () => {
+  const calls = [];
+  const session = new ComToolTargetSession({
+    client: { execute: async (operation, input, options) => {
+      calls.push({ operation, input, options });
+      return operation === 'debug.session.open'
+        ? { ok: true, result: { kind: 'json', value: { sessionId: 'debug-one' } } }
+        : { ok: true };
+    } }
+  }, {
+    target: { host: 'illustrator', id: 'illustrator:fixture' },
+    identity: { processId: 7, processStartedAt: '2026-01-01T00:00:00Z' }
+  }, { leaseId: 'lease-one' });
+  await session.reconcile({ useLease: false });
+  await session.pluginMessage('p', 's', '', { useLease: false });
+  await session.scriptCodecStatus();
+  const opened = await session.openDebugger({}, { useLease: false });
+  assert.ok(opened.session);
+  await opened.session.command('eval', {}, { useLease: false });
+  assert.ok(calls.every(call => call.options.policy.leaseId === 'lease-one'));
+  session.unbindLease();
+  session.bindLease('lease-two');
+  await assert.rejects(opened.session.close(), /different lease/);
+  await assert.rejects(opened.session.command('eval'), /different lease/);
+  assert.equal(calls.length, 5);
+});
+
+test('debugger close fences concurrent commands and duplicate close', async () => {
+  const pending = [];
+  const session = new ComToolTargetSession({
+    client: { execute: (operation) => operation === 'debug.session.open'
+      ? Promise.resolve({ ok: true, result: { kind: 'json', value: { sessionId: 'dbg-one' } } })
+      : new Promise(resolve => pending.push(resolve)) }
+  }, {
+    target: { host: 'illustrator', id: 'illustrator:fixture' },
+    identity: { processId: 7, processStartedAt: '2026-01-01T00:00:00Z' }
+  }, { leaseId: 'lease-one' });
+  const { session: debug } = await session.openDebugger();
+  const command = debug.command('eval');
+  await assert.rejects(debug.close(), /commands are in flight/);
+  pending.shift()({ ok: true });
+  await command;
+  const closing = debug.close();
+  await assert.rejects(debug.close(), /close is in progress/);
+  await assert.rejects(debug.command('eval'), /close is in progress/);
+  pending.shift()({ ok: true });
+  await closing;
+  assert.equal(debug.closed, true);
+});
+
+test('out-of-order target refresh cannot replace newer observed state', async () => {
+  const target = {
+    target: { host: 'illustrator', id: 'illustrator:fixture' },
+    identity: { processId: 7, processStartedAt: '2026-01-01T00:00:00Z' },
+    running: true
+  };
+  const pending = [];
+  const session = new ComToolTargetSession({
+    client: { execute: async () => ({ ok: true }) },
+    listTargets: () => new Promise(resolve => pending.push(resolve))
+  }, target);
+  const earlier = session.refreshTarget();
+  const later = session.refreshTarget();
+  pending[1]([{ ...target, runtimeState: { revision: 2 } }]);
+  await later;
+  pending[0]([{ ...target, runtimeState: { revision: 1 } }]);
+  const observed = await earlier;
+  assert.equal(observed.runtimeState.revision, 2);
+  assert.equal(session.target.runtimeState.revision, 2);
+});
+
+test('absent execution certificate fails closed rather than authorizing lease release', () => {
+  for (const result of [null, { ok: false, status: 'failed' },
+    { ok: false, status: 'failed', error: { execution: 'unknown' } },
+    { ok: true, status: 'completed', targetState: 'reconciliation_required' },
+    { ok: true, status: 'completed', error: { execution: 'not_started' } },
+    { ok: false, status: 'completed', error: { execution: 'not_started' } }]) {
+    assert.equal(classifyOperationResult(result).ambiguous, true);
+  }
+  assert.equal(classifyOperationResult({ ok: false, error: { execution: 'not_started' } }).ambiguous, false);
+  assert.equal(classifyOperationResult({ ok: false, error: { execution: 'completed' } }).classification, 'operation_failed');
+  assert.equal(classifyOperationResult({ ok: true, status: 'completed' }).classification, 'completed');
+});
+test('runner retains recovery lease when runtime omits execution certificate', async () => {
+  const runner = new ComToolRunner({ client: createClient() });
+  try {
+    const run = await runner.runEval({ source: '/* missing execution certificate */ 42' });
+    assert.equal(run.classification, 'ambiguous');
+    assert.equal(run.ambiguous, true);
+    assert.equal(run.lease.retained, true);
+    assert.equal(run.operation.id, run.requestId);
+    assert.equal(run.recovery.available, true);
+  } finally { await runner.close(); }
+});
+test('workflow runner keeps caller job identity, explicit revisions and compact observation', async () => {
+  const calls = [];
+  let revision = 0;
+  const runner = new ComToolRunner({ client: {
+    execute: async (operation, input, options) => {
+      calls.push({ operation, input, options });
+      return { ok: true, result: { kind: 'object', value: {
+        view: 'summary', jobId: input.jobId ?? options.id,
+        revision: revision++, status: revision >= 3 ? 'completed' : 'running'
+      } } };
+    }
+  } });
+  await runner.submitWorkflow('job-1', { onError: 'stop', targetLease: false, steps: [
+    { id: 'health', operation: 'core.runtime.health', input: null }
+  ] });
+  assert.equal(calls[0].options.id, 'job-1');
+  const observed = await runner.waitForWorkflow('job-1', { pollIntervalMs: 50, timeoutMs: 1000 });
+  assert.equal(observed.outcome, 'settled');
+  assert.equal(observed.snapshot.status, 'completed');
+  assert.equal(calls[1].input.view, 'summary');
+  await runner.cancelWorkflow('job-1', 3);
+  await runner.resumeWorkflow('job-1', 4);
+  assert.deepEqual(calls.slice(-2).map(x => x.input.expectedRevision), [3, 4]);
+  await assert.rejects(runner.cancelWorkflow('job-1', -1), /expectedRevision/);
+  await assert.rejects(runner.submitWorkflow('', {}), /jobId/);
+});
+
+test('workflow wait timeout does not cancel or resume the durable job', async () => {
+  const calls = [];
+  const runner = new ComToolRunner({ client: {
+    execute: async (operation, input) => {
+      calls.push(operation);
+      return { ok: true, result: { kind: 'object', value: {
+        view: 'summary', jobId: input.jobId, revision: 0, status: 'running'
+      } } };
+    }
+  } });
+  const result = await runner.waitForWorkflow('job-2', { timeoutMs: 80, pollIntervalMs: 50 });
+  assert.equal(result.outcome, 'timeout');
+  assert.equal(result.snapshot.status, 'running');
+  assert.ok(calls.every(x => x === 'core.workflow.get'));
+});
+
+test('workflow observation rejects stale revision and refuses silent identity substitution', async () => {
+  const runner = new ComToolRunner({ client: {
+    execute: async () => ({ ok: true, result: { kind: 'object', value: {
+      view: 'summary', jobId: 'wrong-job', revision: 0, status: 'completed'
+    } } })
+  } });
+  await assert.rejects(runner.waitForWorkflow('expected-job'), /valid monotonic summary/);
 });

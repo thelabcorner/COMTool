@@ -367,6 +367,46 @@ public sealed class RuntimeSupervisorWorkflowTests
                 .GetString());
     }
 
+    [Fact]
+    public async Task CompactWorkflowObservationOmitsInputAndResultPayloads()
+    {
+        var state = Path.Combine(Path.GetTempPath(), "comtool-workflow-summary", Guid.NewGuid().ToString("N"));
+        await using var runtime = new RuntimeSupervisor(["illustrator"],
+            new WorkerBrokerOptions { WorkerExecutablePath = Path.Combine(state, "unused.exe") }, state);
+        var submitted = await runtime.ExecuteAsync(Request("summary-job", "core.workflow.submit",
+            HealthWorkflow("core.runtime.health")));
+        Assert.True(submitted.Ok, submitted.Error?.Message);
+        await WaitForStatusAsync(runtime, "summary-job", "summary-completion");
+        var result = await runtime.ExecuteAsync(Request("summary-get", "core.workflow.get",
+            """{"jobId":"summary-job","view":"summary"}"""));
+        Assert.True(result.Ok, result.Error?.Message);
+        var summary = ReadValue(result);
+        Assert.Equal("summary", summary.GetProperty("view").GetString());
+        Assert.Equal("completed", summary.GetProperty("status").GetString());
+        Assert.Equal(1, summary.GetProperty("stepCounts").GetProperty("completed").GetInt32());
+        Assert.False(summary.TryGetProperty("steps", out _));
+        Assert.False(summary.TryGetProperty("requestFingerprint", out _));
+    }
+
+    [Fact]
+    public void WorkflowAmbiguityOverridesContradictorySuccessAndMissingCertificate()
+    {
+        var result = new OperationResult
+        {
+            ProtocolVersion = ProtocolVersion.Current, Id = "test", Operation = "core.runtime.health",
+            Ok = false, Status = OperationStatus.Failed, TargetState = TargetState.Known
+        };
+        Assert.True(RuntimeSupervisor.IsWorkflowResultAmbiguous(result));
+        Assert.True(RuntimeSupervisor.IsWorkflowResultAmbiguous(result with
+        {
+            Ok = true, Status = OperationStatus.Completed, TargetState = TargetState.ReconciliationRequired
+        }));
+        Assert.False(RuntimeSupervisor.IsWorkflowResultAmbiguous(result with
+        {
+            Ok = true, Status = OperationStatus.Completed
+        }));
+    }
+
     private static string HealthWorkflow(string operation) =>
         $$"""
         {

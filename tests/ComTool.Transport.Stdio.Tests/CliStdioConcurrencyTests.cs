@@ -242,6 +242,76 @@ public sealed class CliStdioConcurrencyTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OperationSearchCommandUsesCanonicalRuntimeRequest(bool targeted)
+    {
+        var pipeName = $"comtool-v2-cli-search-{Guid.NewGuid():N}";
+        using var cts = new CancellationTokenSource();
+        var seen = new TaskCompletionSource<OperationRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var server = new RuntimePipeServer((request, _) =>
+        {
+            seen.TrySetResult(request);
+            if (!targeted) return Task.FromResult(ComTool.Runtime.OperationSearch.Execute(request));
+            var capabilities = new[] { new CapabilityDescriptor
+            {
+                Name = "illustrator.document.save", Version = "1",
+                MutationClass = MutationClass.DocumentLifecycle, Supported = true, Host = "illustrator"
+            } };
+            return Task.FromResult(ComTool.Runtime.OperationSearch.Execute(request, request.Target, capabilities));
+        }, pipeName);
+        var serverTask = server.RunAsync(cts.Token);
+        var cliDll = Path.Combine(AppContext.BaseDirectory, "ComTool.Cli.dll");
+        using var process = new Process
+        {
+            StartInfo = new ProcessStartInfo
+            {
+                FileName = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet",
+                RedirectStandardOutput = true, RedirectStandardError = true,
+                UseShellExecute = false, CreateNoWindow = true
+            }
+        };
+        foreach (var arg in new[] { cliDll, "operations-search", "--query", "document save",
+            "--host", "illustrator", "--requires-lease", "--limit", "2", "--pipe", pipeName })
+            process.StartInfo.ArgumentList.Add(arg);
+        if (targeted)
+        {
+            process.StartInfo.ArgumentList.Add("--target");
+            process.StartInfo.ArgumentList.Add("illustrator:fixture");
+            process.StartInfo.ArgumentList.Add("--lease");
+            process.StartInfo.ArgumentList.Add(new string('A', 64));
+        }
+        try
+        {
+            Assert.True(process.Start());
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True(process.ExitCode == 0, await stderr);
+            var request = await seen.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(targeted ? "core.target.operations.search" : "core.operations.search", request.Operation);
+            if (targeted)
+            {
+                Assert.Equal("illustrator:fixture", request.Target?.Id);
+                Assert.Equal(new string('A', 64), request.Policy?.LeaseId);
+            }
+            else Assert.Null(request.Target);
+            Assert.Equal("document save", request.Input.GetProperty("query").GetString());
+            Assert.True(request.Input.GetProperty("requiresLease").GetBoolean());
+            var result = ProtocolJson.DeserializeResult(await stdout);
+            Assert.True(result.Ok, result.Error?.Message);
+            Assert.Equal(targeted ? 1 : 2, result.Result!.Value!.Value.GetProperty("count").GetInt32());
+            Assert.Equal(!targeted, result.Result!.Value!.Value.GetProperty("catalogOnly").GetBoolean());
+        }
+        finally
+        {
+            if (!process.HasExited) { process.Kill(entireProcessTree: true); await process.WaitForExitAsync(); }
+            cts.Cancel();
+            await serverTask;
+        }
+    }
+
     private static string RequestLine(
         string id,
         string operation) =>

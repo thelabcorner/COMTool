@@ -60,6 +60,8 @@ async function exercise(client: ComToolClient, target: TargetDescriptor) {
   const runner = new ComToolRunner({ client });
   const operations = await runner.listOperations();
   operations[0]?.requiresLease;
+  const matches = await runner.searchOperations({ query: 'document save', limit: 4 });
+  matches.operations[0]?.requiresLease;
   const operation = await runner.describeOperation('script.eval');
   operation.mutationResolution;
   operation.policyLimits?.retryBudgetMs.default;
@@ -132,9 +134,18 @@ async function exercise(client: ComToolClient, target: TargetDescriptor) {
 
   const status: OperationResult = await session.status();
   status.ok;
+  const workflow = await runner.waitForWorkflow('job-id');
+  workflow.snapshot?.stepCounts.completed;
+  const targetSearch = await session.searchOperations({ query: 'document save' });
+  targetSearch.result?.value?.target.id;
+  const capabilities = await session.capabilities();
+  capabilities.result?.value?.capabilities[0]?.supported;
 
   const lease = await session.acquireLease({ ttlMs: 300_000 });
   lease.id;
+  const set: OperationResult = await session.comSet("ActiveDocument.Name", "example");
+  const call: OperationResult = await session.comCall("ActiveDocument.Save", [], { id: "types-call" });
+  void set; void call;
 
   const pluginMessage = await session.pluginMessage(
     'ExamplePlugin',

@@ -95,7 +95,7 @@ public sealed class IllustratorDocumentOperationsTests
         // SaveOptions.DONOTSAVECHANGES is mandatory or Illustrator raises a
         // modal save prompt for a dirty document.
         Assert.Contains(
-            "close(2)",
+            "close(SaveOptions.DONOTSAVECHANGES)",
             executor.LastSource,
             StringComparison.Ordinal);
 
@@ -127,7 +127,7 @@ public sealed class IllustratorDocumentOperationsTests
 
         Assert.True(result.Ok);
         Assert.Contains(
-            "close(1)",
+            "close(SaveOptions.SAVECHANGES)",
             executor.LastSource,
             StringComparison.Ordinal);
 
@@ -178,7 +178,7 @@ public sealed class IllustratorDocumentOperationsTests
 
         Assert.True(result.Ok);
         Assert.Contains(
-            "close(2)",
+            "close(SaveOptions.DONOTSAVECHANGES)",
             executor.LastSource,
             StringComparison.Ordinal);
         Assert.Equal(1, target.CloseCallCount);
@@ -253,9 +253,9 @@ public sealed class IllustratorDocumentOperationsTests
 
         Assert.True(result.Ok);
 
-        // Zero-based selector index 1 must become 1-based COM item 2.
+        // The ExtendScript collection is zero-based, unlike COM Item.
         Assert.Contains(
-            "documents.item(2)",
+            "documents[1]",
             executor.LastSource,
             StringComparison.Ordinal);
 
@@ -320,7 +320,7 @@ public sealed class IllustratorDocumentOperationsTests
 
         Assert.True(result.Ok);
         Assert.Contains(
-            "documents.item(2)",
+            "documents[1]",
             executor.LastSource,
             StringComparison.Ordinal);
         Assert.Equal(1, second.CloseCallCount);
@@ -550,7 +550,9 @@ public sealed class IllustratorDocumentOperationsTests
             """{"document":{"index":0},"closePolicy":"discard"}""");
 
         Assert.False(result.Ok);
-        Assert.Equal("document_close_failed", result.Error?.Kind);
+        Assert.Equal("document_lifecycle_outcome_ambiguous", result.Error?.Kind);
+        Assert.Equal(ExecutionState.Ambiguous, result.Error?.Execution);
+        Assert.Equal(1, executor.CallCount);
         Assert.Contains(
             "malformed",
             result.Error?.Message ?? string.Empty,
@@ -578,7 +580,7 @@ public sealed class IllustratorDocumentOperationsTests
 
         Assert.True(result.Ok);
         Assert.Contains(
-            "app.documents.add(1)",
+            "app.documents.add(DocumentColorSpace.RGB)",
             executor.LastSource,
             StringComparison.Ordinal);
 
@@ -720,6 +722,7 @@ public sealed class IllustratorDocumentOperationsTests
             $"status={result.Status} kind={result.Error?.Kind} msg={result.Error?.Message} exec={result.Error?.Execution}");
 
         var payload = Value(result);
+        Assert.True(payload.GetProperty("exists").GetBoolean());
         Assert.True(
             payload.GetProperty("document").GetProperty("saved").GetBoolean());
         Assert.Equal(
@@ -767,6 +770,18 @@ public sealed class IllustratorDocumentOperationsTests
     // Deterministic ES3 script generation
     // =====================================================================
 
+    [Theory]
+    [InlineData(1,320.0,240.0,"app.documents.add(DocumentColorSpace.RGB,320,240)")]
+    [InlineData(2,123.5,456.25,"app.documents.add(DocumentColorSpace.CMYK,123.5,456.25)")]
+    [InlineData(null,null,240.0,"app.documents.add(undefined,undefined,240)")]
+    [InlineData(null,null,null,"app.documents.add()")]
+    public void CreateScriptUsesNativeEnumDimensionsAndCausalReceipt(int? space,double? width,double? height,string expected)
+    {
+        var source = IllustratorDocumentOperations.BuildCreateDocumentScript(space,width,height);
+        Assert.Contains(expected,source,StringComparison.Ordinal);
+        Assert.Contains("kind:'created',document:String(__ct_doc.name)",source,StringComparison.Ordinal);
+    }
+
     [Fact]
     public void GeneratedScriptsAvoidModernJavaScriptSyntax()
     {
@@ -796,6 +811,53 @@ public sealed class IllustratorDocumentOperationsTests
             Assert.DoesNotContain("`", source, StringComparison.Ordinal);
             Assert.DoesNotContain("class ", source, StringComparison.Ordinal);
         }
+    }
+
+    [Fact]
+    public void TypedMutationBootstrapsOnlyExactPreBodySentinel()
+    {
+        var responses = new Queue<string>(new[] {
+            """{"__comtoolTransport":"eson_missing"}""",
+            IllustratorScriptEval.EsonReadyToken,
+            """{"ok":true,"kind":"created","document":"Untitled-1"}"""
+        });
+        var sources = new List<string>();
+        var result = IllustratorScriptEval.ExecuteDocumentMutation(new object(), "return 'fixture';",
+            (_, source, _) => { sources.Add(source); return responses.Dequeue(); });
+        Assert.Equal(3, sources.Count);
+        Assert.Equal(sources[0], sources[2]);
+        Assert.DoesNotContain("return 'fixture';", sources[1], StringComparison.Ordinal);
+        Assert.Contains("created", result, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("not-json")]
+    [InlineData("{\"ok\":true}")]
+    [InlineData("{\"ok\":false,\"ok\":true,\"document\":\"x\"}")]
+    [InlineData("{\"__comtoolTransport\":\"eson_missing\",\"extra\":true}")]
+    public void MalformedMutationReceiptNeverResubmits(string raw)
+    {
+        var calls = 0;
+        var error = Assert.Throws<HostAdapterException>(() =>
+            IllustratorScriptEval.ExecuteDocumentMutation(new object(), "return 'fixture';",
+                (_, _, _) => { calls++; return raw; }));
+        Assert.Equal(1, calls);
+        Assert.Equal(ExecutionState.Ambiguous, error.Execution);
+    }
+
+    [Fact]
+    public void MissingCodecAfterBootstrapIsNotStarted()
+    {
+        var responses = new Queue<string>(new[] {
+            """{"__comtoolTransport":"eson_missing"}""",
+            IllustratorScriptEval.EsonReadyToken,
+            """{"__comtoolTransport":"eson_missing"}"""
+        });
+        var error = Assert.Throws<HostAdapterException>(() =>
+            IllustratorScriptEval.ExecuteDocumentMutation(new object(), "return 'fixture';",
+                (_, _, _) => responses.Dequeue()));
+        Assert.Empty(responses);
+        Assert.Equal(ExecutionState.NotStarted, error.Execution);
     }
 
     [Fact]
@@ -1045,6 +1107,18 @@ public sealed class RecordingScriptExecutor
 
     private static int ExtractDocumentsItemIndex(string source)
     {
+        const string scriptMarker = "documents[";
+        var scriptStart = source.IndexOf(scriptMarker, StringComparison.Ordinal);
+        if (scriptStart >= 0)
+        {
+            scriptStart += scriptMarker.Length;
+            var scriptEnd = source.IndexOf(']', scriptStart);
+            if (scriptEnd < 0)
+                throw new InvalidOperationException("Unterminated ExtendScript document index.");
+            return int.Parse(source[scriptStart..scriptEnd],
+                System.Globalization.CultureInfo.InvariantCulture);
+        }
+
         const string marker = "documents.item(";
         var start = source.IndexOf(marker, StringComparison.Ordinal);
         if (start < 0)

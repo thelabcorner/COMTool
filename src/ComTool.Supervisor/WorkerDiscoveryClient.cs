@@ -201,6 +201,7 @@ public static class WorkerDiscoveryClient
             if (framed is not null)
                 await framed.DisposeAsync().ConfigureAwait(false);
 
+            WorkerProcessStartup.CloseDiagnostics(process);
             process?.Dispose();
         }
     }

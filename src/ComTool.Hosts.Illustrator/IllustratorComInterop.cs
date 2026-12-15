@@ -15,48 +15,99 @@ internal static class IllustratorComInterop
     private const int RpcSCallFailed = unchecked((int)0x800706BE);
     private const int RpcSServerUnavailable = unchecked((int)0x800706BA);
 
-    private static readonly AsyncLocal<TimeSpan?> RequestRetryBudget = new();
+    private static readonly AsyncLocal<RetryAllowance?> RequestRetryBudget = new();
 
     /// <summary>
-    /// Applies one operation's retry budget to every COM helper reached on the
-    /// current async/thread flow. The worker command lane is serialized, and
-    /// the previous scope is restored on dispose so no request can leak policy
-    /// into the next one.
+    /// One shared allowance for time spent in rejected/failed retryable attempts
+    /// and backoff across the serialized operation. Successful calls do not
+    /// consume it; the independent worker watchdog bounds execution itself.
     /// </summary>
     internal static IDisposable PushRetryBudget(int? retryBudgetMs)
     {
-        if (retryBudgetMs is { } value &&
-            !OperationPolicy.IsValidRetryBudget(value))
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(retryBudgetMs),
-                value,
-                $"Retry budget must be between " +
-                $"{OperationPolicy.MinRetryBudgetMs} and " +
-                $"{OperationPolicy.MaxRetryBudgetMs} ms.");
-        }
+        var milliseconds = retryBudgetMs ?? OperationPolicy.DefaultRetryBudgetMs;
+        if (!OperationPolicy.IsValidRetryBudget(milliseconds))
+            throw new ArgumentOutOfRangeException(nameof(retryBudgetMs));
 
         var previous = RequestRetryBudget.Value;
-        RequestRetryBudget.Value = retryBudgetMs is { } milliseconds
-            ? TimeSpan.FromMilliseconds(milliseconds)
-            : null;
+        RequestRetryBudget.Value = new RetryAllowance(TimeSpan.FromMilliseconds(milliseconds));
         return new RetryBudgetScope(previous);
     }
 
-    private static TimeSpan ResolveRetryBudget(TimeSpan? explicitBudget) =>
-        explicitBudget ??
-        RequestRetryBudget.Value ??
-        TimeSpan.FromMilliseconds(OperationPolicy.DefaultRetryBudgetMs);
+    private sealed class RetryAllowance(TimeSpan budget)
+    {
+        public TimeSpan Remaining { get; private set; } = budget;
+        public void Charge(TimeSpan elapsed) =>
+            Remaining = elapsed >= Remaining ? TimeSpan.Zero : Remaining - elapsed;
+    }
 
-    private sealed class RetryBudgetScope(TimeSpan? previous) : IDisposable
+    private sealed class RetryBudgetScope(RetryAllowance? previous) : IDisposable
     {
         private int _disposed;
-
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 0)
                 RequestRetryBudget.Value = previous;
         }
+    }
+
+    private struct RetryWindow
+    {
+        private readonly RetryAllowance? _shared = RequestRetryBudget.Value;
+        private TimeSpan _localRemaining;
+        private readonly TimeSpan _initial;
+        private TimeSpan _delay = TimeSpan.FromMilliseconds(25);
+        private TimeSpan _spent;
+        public int Attempts { get; private set; }
+        private TimeSpan Remaining => _shared is not null && _shared.Remaining < _localRemaining
+            ? _shared.Remaining : _localRemaining;
+
+        public RetryWindow(TimeSpan? explicitBudget)
+        {
+            var budget = explicitBudget ?? TimeSpan.FromMilliseconds(OperationPolicy.DefaultRetryBudgetMs);
+            if (explicitBudget is null && _shared is not null)
+                budget = _shared.Remaining;
+            if (budget < TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(explicitBudget));
+            _localRemaining = budget;
+            _initial = Remaining;
+        }
+
+        public long BeginAttempt()
+        {
+            Attempts++;
+            return System.Diagnostics.Stopwatch.GetTimestamp();
+        }
+
+        private void Charge(long since)
+        {
+            var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(since);
+            _spent += elapsed;
+            _localRemaining = elapsed >= _localRemaining ? TimeSpan.Zero : _localRemaining - elapsed;
+            _shared?.Charge(elapsed);
+        }
+
+        public bool TryBackoff(long attemptStarted)
+        {
+            Charge(attemptStarted);
+            // Do not sleep out the remainder and then dispatch beyond the budget.
+            if (Remaining <= _delay) return false;
+            var since = System.Diagnostics.Stopwatch.GetTimestamp();
+            Thread.Sleep(_delay);
+            Charge(since);
+            _delay = TimeSpan.FromMilliseconds(Math.Min(_delay.TotalMilliseconds * 2, 250));
+            return Remaining > TimeSpan.Zero;
+        }
+
+        public IReadOnlyList<EvidenceItem> Evidence(string stage) =>
+        [
+            new("com_retry", System.Text.Json.JsonSerializer.SerializeToElement(new
+            {
+                stage,
+                attempts = Attempts,
+                budgetMs = _initial.TotalMilliseconds,
+                spentMs = _spent.TotalMilliseconds,
+                remainingMs = Remaining.TotalMilliseconds
+            }))
+        ];
     }
 
     [DllImport("ole32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
@@ -122,72 +173,26 @@ internal static class IllustratorComInterop
         ArgumentNullException.ThrowIfNull(source);
         EnsureSta();
 
-        var budget = ResolveRetryBudget(rejectionRetryBudget);
-        var started = System.Diagnostics.Stopwatch.StartNew();
-        var delay = TimeSpan.FromMilliseconds(25);
+        var value = DispatchMutation(
+            () => InvokeDoJavaScriptOnce(application, source, executionMode),
+            rejectionRetryBudget, "script_dispatch");
 
-        while (true)
+        // The host accepted the call. A conversion failure is never grounds
+        // for dispatching the script again, even if its HRESULT is rejected.
+        try
         {
-            try
-            {
-                var value = InvokeDoJavaScriptOnce(
-                    application,
-                    source,
-                    executionMode);
-
-                return value as string
-                    ?? Convert.ToString(
-                        value,
-                        CultureInfo.InvariantCulture)
-                    ?? string.Empty;
-            }
-            catch (COMException ex)
-                when (IsDefinitelyRejectedBeforeExecution(ex.HResult))
-            {
-                var remaining = budget - started.Elapsed;
-                if (remaining <= TimeSpan.Zero)
-                {
-                    throw new HostAdapterException(
-                        "host_busy",
-                        ex.Message,
-                        retryable: true,
-                        ExecutionState.NotStarted,
-                        ex.HResult,
-                        ex);
-                }
-
-                var sleep =
-                    delay <= remaining ? delay : remaining;
-                Thread.Sleep(sleep);
-                delay = TimeSpan.FromMilliseconds(
-                    Math.Min(delay.TotalMilliseconds * 2, 250));
-            }
-            catch (COMException ex)
-            {
-                // Once a script dispatch is accepted, transport/server
-                // failure cannot prove whether user code ran. Never blindly
-                // replay arbitrary ExtendScript after this point.
-                throw new HostAdapterException(
-                    Classify(ex.HResult),
-                    ex.Message,
-                    retryable: false,
-                    ExecutionState.Ambiguous,
-                    ex.HResult,
-                    ex);
-            }
-            catch (Exception ex)
-                when (ex is MissingMethodException or
-                    TargetParameterCountException or
-                    ArgumentException)
-            {
-                throw new HostAdapterException(
-                    "com_signature_mismatch",
-                    ex.Message,
-                    retryable: false,
-                    ExecutionState.NotStarted,
-                    ex.HResult,
-                    ex);
-            }
+            return value as string
+                ?? Convert.ToString(value, CultureInfo.InvariantCulture)
+                ?? string.Empty;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            throw new HostAdapterException(
+                "script_result_conversion_failed",
+                "Illustrator accepted the script but its return value could not be converted.",
+                retryable: false, ExecutionState.Ambiguous, ex.HResult, ex,
+                [new EvidenceItem("com_dispatch", System.Text.Json.JsonSerializer.SerializeToElement(
+                    new { stage = "script_result_conversion", accepted = true }))]);
         }
     }
 
@@ -209,44 +214,29 @@ internal static class IllustratorComInterop
         Func<T> operation,
         TimeSpan? retryBudget = null)
     {
-        var budget = ResolveRetryBudget(retryBudget);
-        var started = System.Diagnostics.Stopwatch.StartNew();
-        var delay = TimeSpan.FromMilliseconds(25);
-
+        ArgumentNullException.ThrowIfNull(operation);
+        var window = new RetryWindow(retryBudget);
+        var sawTransportFailure = false;
         while (true)
         {
-            try
-            {
-                return operation();
-            }
+            var attempt = window.BeginAttempt();
+            try { return operation(); }
             catch (COMException ex) when (IsRetryableBusy(ex.HResult))
             {
-                var remaining = budget - started.Elapsed;
-                if (remaining <= TimeSpan.Zero)
-                {
-                    throw new HostAdapterException(
-                        "host_busy",
-                        ex.Message,
-                        retryable: true,
-                        ExecutionState.NotStarted,
-                        ex.HResult,
-                        ex);
-                }
-
-                var sleep = delay <= remaining ? delay : remaining;
-                Thread.Sleep(sleep);
-                var nextMs = Math.Min(delay.TotalMilliseconds * 2, 250);
-                delay = TimeSpan.FromMilliseconds(nextMs);
+                sawTransportFailure |= !IsDefinitelyRejectedBeforeExecution(ex.HResult);
+                if (window.TryBackoff(attempt)) continue;
+                var rejected = !sawTransportFailure;
+                throw new HostAdapterException(
+                    rejected ? "host_busy" : "host_read_transport_failed",
+                    ex.Message, retryable: rejected,
+                    rejected ? ExecutionState.NotStarted : ExecutionState.Started,
+                    ex.HResult, ex, window.Evidence("read"));
             }
             catch (COMException ex)
             {
-                throw new HostAdapterException(
-                    Classify(ex.HResult),
-                    ex.Message,
-                    retryable: false,
-                    ExecutionState.Started,
-                    ex.HResult,
-                    ex);
+                throw new HostAdapterException(Classify(ex.HResult), ex.Message,
+                    retryable: false, ExecutionState.Started, ex.HResult, ex,
+                    window.Evidence("read"));
             }
         }
     }
@@ -261,70 +251,11 @@ internal static class IllustratorComInterop
         ArgumentException.ThrowIfNullOrWhiteSpace(method);
         ArgumentNullException.ThrowIfNull(args);
         EnsureSta();
+        return DispatchMutation(() => InvokeMethodOnce(target, method, args),
+            rejectionRetryBudget, "method_dispatch");
+    }
 
-        var budget = ResolveRetryBudget(rejectionRetryBudget);
-        var started = System.Diagnostics.Stopwatch.StartNew();
-        var delay = TimeSpan.FromMilliseconds(25);
-
-        while (true)
-        {
-            try
-            {
-                return InvokeMethodOnce(target, method, args);
-            }
-            catch (COMException ex)
-                when (IsDefinitelyRejectedBeforeExecution(ex.HResult))
-            {
-                var remaining = budget - started.Elapsed;
-                if (remaining <= TimeSpan.Zero)
-                {
-                    throw new HostAdapterException(
-                        "host_busy",
-                        ex.Message,
-                        retryable: true,
-                        ExecutionState.NotStarted,
-                        ex.HResult,
-                        ex);
-                }
-
-                var sleep =
-                    delay <= remaining ? delay : remaining;
-                Thread.Sleep(sleep);
-                delay = TimeSpan.FromMilliseconds(
-                    Math.Min(delay.TotalMilliseconds * 2, 250));
-            }
-            catch (COMException ex)
-            {
-                throw new HostAdapterException(
-                    Classify(ex.HResult),
-                    ex.Message,
-                    retryable: false,
-                    ExecutionState.Ambiguous,
-                    ex.HResult,
-                    ex);
-            }
-            catch (Exception ex)
-                when (ex is MissingMethodException or
-                    TargetParameterCountException or
-                    ArgumentException)
-                {
-                    throw new HostAdapterException(
-                        "com_signature_mismatch",
-                        ex.Message,
-                        retryable: false,
-                        ExecutionState.NotStarted,
-                        ex.HResult,
-                        ex);
-                }
-            }
-        }
-
-    /// <summary>
-    /// Property-put sibling of <see cref="InvokeMutationMethod"/>. The retry
-    /// budget covers only HRESULTs rejected before the call can run; once the
-    /// host may have accepted the put, failure is ambiguous and must never be
-    /// replayed.
-    /// </summary>
+    /// <summary>Retry only certified pre-dispatch rejection; never replay accepted puts.</summary>
     public static void PutMutationProperty(
         object target,
         string property,
@@ -334,63 +265,44 @@ internal static class IllustratorComInterop
         ArgumentNullException.ThrowIfNull(target);
         ArgumentException.ThrowIfNullOrWhiteSpace(property);
         EnsureSta();
+        DispatchMutation<object?>(() =>
+        {
+            InvokePropertyPutOnce(target, property, value);
+            return null;
+        }, rejectionRetryBudget, "property_dispatch");
+    }
 
-        var budget = ResolveRetryBudget(rejectionRetryBudget);
-        var started = System.Diagnostics.Stopwatch.StartNew();
-        var delay = TimeSpan.FromMilliseconds(25);
-
+    private static T DispatchMutation<T>(Func<T> operation, TimeSpan? budget, string stage)
+    {
+        var window = new RetryWindow(budget);
         while (true)
         {
-            try
+            var attempt = window.BeginAttempt();
+            try { return operation(); }
+            catch (COMException ex) when (IsDefinitelyRejectedBeforeExecution(ex.HResult))
             {
-                InvokePropertyPutOnce(target, property, value);
-                return;
-            }
-            catch (COMException ex)
-                when (IsDefinitelyRejectedBeforeExecution(ex.HResult))
-            {
-                var remaining = budget - started.Elapsed;
-                if (remaining <= TimeSpan.Zero)
-                {
-                    throw new HostAdapterException(
-                        "host_busy",
-                        ex.Message,
-                        retryable: true,
-                        ExecutionState.NotStarted,
-                        ex.HResult,
-                        ex);
-                }
-
-                var sleep =
-                    delay <= remaining ? delay : remaining;
-                Thread.Sleep(sleep);
-                delay = TimeSpan.FromMilliseconds(
-                    Math.Min(delay.TotalMilliseconds * 2, 250));
+                if (window.TryBackoff(attempt)) continue;
+                throw new HostAdapterException("host_busy", ex.Message, retryable: true,
+                    ExecutionState.NotStarted, ex.HResult, ex, window.Evidence(stage));
             }
             catch (COMException ex)
             {
-                throw new HostAdapterException(
-                    Classify(ex.HResult),
-                    ex.Message,
-                    retryable: false,
-                    ExecutionState.Ambiguous,
-                    ex.HResult,
-                    ex);
+                throw new HostAdapterException(Classify(ex.HResult), ex.Message,
+                    retryable: false, ExecutionState.Ambiguous, ex.HResult, ex, window.Evidence(stage));
             }
-            catch (Exception ex)
-                when (ex is MissingMemberException or
-                    MissingMethodException or
-                    TargetException or
-                    TargetParameterCountException or
-                    ArgumentException)
+            catch (TargetInvocationException ex)
             {
-                throw new HostAdapterException(
-                    "com_signature_mismatch",
-                    ex.Message,
-                    retryable: false,
-                    ExecutionState.NotStarted,
-                    ex.HResult,
-                    ex);
+                // Reflection entered the target method. A managed exception from
+                // inside it is not a signature mismatch or a safe replay signal.
+                throw new HostAdapterException("com_dispatch_failed", ex.Message,
+                    retryable: false, ExecutionState.Ambiguous,
+                    ex.InnerException?.HResult ?? ex.HResult, ex, window.Evidence(stage));
+            }
+            catch (Exception ex) when (ex is MissingMemberException or TargetException or
+                TargetParameterCountException or ArgumentException)
+            {
+                throw new HostAdapterException("com_signature_mismatch", ex.Message,
+                    retryable: false, ExecutionState.NotStarted, ex.HResult, ex, window.Evidence(stage));
             }
         }
     }

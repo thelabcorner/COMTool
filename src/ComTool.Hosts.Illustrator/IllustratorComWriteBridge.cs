@@ -22,10 +22,8 @@ namespace ComTool.Hosts.Illustrator;
 /// * parses the transport envelope into a fixed outcome.
 ///
 /// The setter body is runtime-authored and contains exactly one fixed member
-/// write. The canonical ESON runtime is assumed already installed on
-/// <c>$.global</c>; the caller (the session shim) is responsible for the
-/// read-only presence check and the ESON bootstrap, which are host-lifecycle
-/// concerns owned elsewhere. This keeps the value itself carried as JSON data
+/// write. The canonical wrapper gates the body on ESON and permits bootstrap
+/// only after a certified pre-body rejection. The value is carried as JSON data
 /// and parsed by ESON rather than concatenated into script text.
 ///
 /// The runtime supervisor owns leases, write-ahead journaling, idempotency, and
@@ -68,7 +66,7 @@ internal static class IllustratorComWriteBridge
             [ActiveArtboardNameProperty] = new WriteTarget(
                 Key: ActiveArtboardNameProperty,
                 DocumentSelectorProperty: "active",
-                Member: "Name",
+                Member: "name",
                 ValueType: "string",
                 ValueProperty: "value",
                 ValueMember: "name")
@@ -101,16 +99,19 @@ internal static class IllustratorComWriteBridge
 
         return
             """
+            if(app.documents.length===0){return {kind:'no_active_document',document:null};}
             var __ct_d=app.activeDocument;
-            if(!__ct_d){return {kind:'no_active_document'};}
-            var __ct_ab=__ct_d.artboards.getActiveArtboard();
-            if(!__ct_ab){return {kind:'no_active_artboard'};}
+            if(!__ct_d){return {kind:'no_active_document',document:null};}
+            var __ct_i=__ct_d.artboards.getActiveArtboardIndex();
+            if(__ct_i<0||__ct_i>=__ct_d.artboards.length){return {kind:'no_active_artboard',document:null};}
+            var __ct_ab=__ct_d.artboards[__ct_i];
+            if(!__ct_ab){return {kind:'no_active_artboard',document:null};}
             var __ct_v=ESON.parse(__CT_VALUE__);
             __ct_ab.__CT_MEMBER__=__ct_v;
-            return {kind:'set',name:String(__ct_ab.name)};
+            return {kind:'set',document:String(__ct_ab.name)};
             """
-            .Replace("__CT_VALUE__", valueJson, StringComparison.Ordinal)
-            .Replace("__CT_MEMBER__", target.Member, StringComparison.Ordinal);
+            .Replace("__CT_MEMBER__", target.Member, StringComparison.Ordinal)
+            .Replace("__CT_VALUE__", JsonSerializer.Serialize(valueJson), StringComparison.Ordinal);
     }
 
     /// <summary>
@@ -200,10 +201,8 @@ internal static class IllustratorComWriteBridge
         string raw;
         try
         {
-            raw = executeScript(
-                appObject,
-                IllustratorScriptEval.BuildDocumentMutationWrapper(body),
-                IllustratorScriptEval.NeverShowDebugger);
+            raw = IllustratorScriptEval.ExecuteDocumentMutation(
+                appObject, body, executeScript);
         }
         catch (HostAdapterException ex)
         {

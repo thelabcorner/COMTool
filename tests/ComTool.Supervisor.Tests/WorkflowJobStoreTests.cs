@@ -139,6 +139,43 @@ public sealed class WorkflowJobStoreTests : IDisposable
         Assert.Equal(0, store.Get(untouched.JobId)!.Revision);
     }
 
+    [Fact]
+    public void CancellationBeforeAdmissionCannotStartPendingStep()
+    {
+        var store = new WorkflowJobStore(_root);
+        var job = Job("cancel-before-admission", "fp") with { Status = "running" };
+        store.CreateOrGet(job);
+        var cancelled = store.Update(job.JobId, current => current with { CancellationRequested = true })!;
+        var observed = store.AdmitStep(job.JobId, 0)!;
+        Assert.Equal(cancelled.Revision, observed.Revision);
+        Assert.Equal("pending", observed.Steps[0].Status);
+        Assert.True(observed.CancellationRequested);
+    }
+
+    [Fact]
+    public void AdmittedStepPersistenceFailurePreservesUnknownExecution()
+    {
+        var store = new WorkflowJobStore(_root);
+        var job = Job("admitted", "fp") with { Status = "running" };
+        store.CreateOrGet(job);
+        var admitted = store.AdmitStep(job.JobId, 0)!;
+        Assert.Equal("running", admitted.Steps[0].Status);
+        Assert.Equal(1, admitted.Revision);
+        var failed = RuntimeSupervisor.FailWorkflow(admitted, "store_failed", "lost evidence");
+        Assert.Equal("reconciliation_required", failed.Status);
+        Assert.Equal("ambiguous", failed.Steps[0].Status);
+        Assert.Same(failed, RuntimeSupervisor.FailWorkflow(failed, "cleanup", "later error"));
+    }
+
+    [Fact]
+    public void DelimiterContainingStepIdentitiesCannotCollide()
+    {
+        Assert.NotEqual(RuntimeSupervisor.WorkflowStepRequestId("a\nb", "c"),
+            RuntimeSupervisor.WorkflowStepRequestId("a", "b\nc"));
+        Assert.Equal(RuntimeSupervisor.WorkflowStepRequestId("a", "b"),
+            RuntimeSupervisor.WorkflowStepRequestId("a", "b"));
+    }
+
     private static WorkflowJobRecord Job(
         string id,
         string fingerprint)

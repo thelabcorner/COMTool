@@ -546,7 +546,10 @@ internal sealed class AdobeTools(RuntimeBridge bridge)
     [McpServerTool(Name = "adobe_execute")]
     [System.ComponentModel.Description(
         "Execute one versioned COM Tool operation through the shared runtime. " +
-        "Returns the canonical OperationResult JSON.")]
+        "Returns the canonical OperationResult JSON. Find relevant operations with core.operations.search (query, host, scope, readOnly, requiresLease, limit, offset); " +
+        "inspect core.operation.describe and core.operation.examples for selected hits; select a strong target with core.targets.list " +
+        "and use core.target.operations.search or core.target.capabilities to check advertised support before mutation. Use a stable requestId and required lease. " +
+        "Never automatically replay an ambiguous or started mutation; inspect its durable incident first.")]
     public Task<string> ExecuteAsync(
         [System.ComponentModel.Description(
             "Normalized operation name, e.g. core.runtime.health, core.targets.list, com.get, script.eval.")]
@@ -554,7 +557,7 @@ internal sealed class AdobeTools(RuntimeBridge bridge)
         [System.ComponentModel.Description("JSON-encoded operation input, or 'null'.")]
         string inputJson = "null",
         [System.ComponentModel.Description(
-            "Caller-stable request id; required for durable mutation replay.")]
+            "Caller-stable request id. Preserve the same id and exact request for durable recovery; never invent a new id to retry an ambiguous mutation.")]
         string? requestId = null,
         [System.ComponentModel.Description("Exclusive target lease id, when required.")]
         string? leaseId = null,

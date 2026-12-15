@@ -11,6 +11,9 @@ namespace ComTool.Hosts.Illustrator;
 
 internal static class IllustratorComReadBridge
 {
+    private const int MaxCachedGetters = 1024;
+    private static readonly object GetterCacheGate = new();
+
     private static readonly ConcurrentDictionary<string, Func<object, object?>> Getters =
         new(StringComparer.Ordinal);
 
@@ -30,56 +33,14 @@ internal static class IllustratorComReadBridge
     public static JsonElement Get(object root, string path)
     {
         var segments = ComAutomationPath.ParseRead(path);
-        object current = root;
-        var ownsCurrent = false;
-
+        var owned = new HashSet<object>(ReferenceEqualityComparer.Instance);
         try
         {
-            foreach (var segment in segments)
-            {
-                var next = LateGet(current, segment.Name);
-                ReleaseIfOwnedAndDifferent(current, ownsCurrent, next);
-
-                current = next
-                    ?? throw new HostAdapterException(
-                        "com_null_intermediate",
-                        $"COM path '{path}' resolved '{segment.Name}' to null.",
-                        retryable: false,
-                        ExecutionState.Started);
-
-                ownsCurrent = IsOwnedTransient(current, root);
-
-                if (segment.Index is not null)
-                {
-                    var indexed = LateCall(
-                        current,
-                        "Item",
-                        [segment.Index.Value + 1]);
-
-                    ReleaseIfOwnedAndDifferent(
-                        current,
-                        ownsCurrent,
-                        indexed);
-
-                    current = indexed
-                        ?? throw new HostAdapterException(
-                            "com_null_indexed_item",
-                            $"COM path '{path}' index [{segment.Index.Value}] resolved to null.",
-                            retryable: false,
-                            ExecutionState.Started);
-
-                    ownsCurrent = IsOwnedTransient(current, root);
-                }
-            }
-
-            var plain = ToPlain(current, root, depth: 0);
-            ownsCurrent = false; // ToPlain owns/released transient final COM values.
-            return JsonSerializer.SerializeToElement(plain);
+            var current = Resolve(root, segments, segments.Length, path, owned);
+            var budget = 65536;
+            return JsonSerializer.SerializeToElement(ToPlain(current, root, 0, owned, ref budget));
         }
-        finally
-        {
-            ReleaseIfOwned(current, ownsCurrent);
-        }
+        finally { ReleaseOwned(owned); }
     }
 
     public static JsonElement CallRead(
@@ -89,91 +50,68 @@ internal static class IllustratorComReadBridge
     {
         var segments = ComAutomationPath.ParseRead(path);
         var final = segments[^1];
-
         if (final.Index is not null)
             throw new ArgumentException(
                 "Read-call target cannot include an index on the method segment.",
                 nameof(path));
-
         if (!ReadOnlyMethods.Contains(final.Name))
-        {
             throw new ArgumentException(
                 $"COM method '{final.Name}' is not in the runtime-owned read-only allowlist.",
                 nameof(path));
-        }
 
         var args = ParseArguments(argsElement);
-
-        object current = root;
-        var ownsCurrent = false;
-        var retainedParents = new List<object>();
-
+        var owned = new HashSet<object>(ReferenceEqualityComparer.Instance);
         try
         {
-            for (var i = 0; i < segments.Length - 1; i++)
-            {
-                var segment = segments[i];
-                var next = LateGet(current, segment.Name);
-
-                RetainIfOwnedAndDifferent(
-                    retainedParents,
-                    current,
-                    ownsCurrent,
-                    next);
-
-                current = next
-                    ?? throw new HostAdapterException(
-                        "com_null_intermediate",
-                        $"COM path '{path}' resolved '{segment.Name}' to null.",
-                        retryable: false,
-                        ExecutionState.Started);
-
-                ownsCurrent = IsOwnedTransient(current, root);
-
-                if (segment.Index is not null)
-                {
-                    var indexed = LateCall(
-                        current,
-                        "Item",
-                        [segment.Index.Value + 1]);
-
-                    RetainIfOwnedAndDifferent(
-                        retainedParents,
-                        current,
-                        ownsCurrent,
-                        indexed);
-
-                    current = indexed
-                        ?? throw new HostAdapterException(
-                            "com_null_indexed_item",
-                            $"COM path '{path}' index [{segment.Index.Value}] resolved to null.",
-                            retryable: false,
-                            ExecutionState.Started);
-
-                    ownsCurrent = IsOwnedTransient(current, root);
-                }
-            }
-
+            var current = Resolve(root, segments, segments.Length - 1, path, owned);
             var result = LateCall(current, final.Name, args);
-            var plain = ToPlain(result, root, depth: 0);
-            return JsonSerializer.SerializeToElement(plain);
+            var budget = 65536;
+            return JsonSerializer.SerializeToElement(ToPlain(result, root, 0, owned, ref budget));
         }
-        finally
+        finally { ReleaseOwned(owned); }
+    }
+
+    private static object Resolve(object root, ComAutomationPathSegment[] segments,
+        int count, string path, HashSet<object> owned)
+    {
+        var current = root;
+        for (var i = 0; i < count; i++)
         {
-            ReleaseOperationChain(
-                current,
-                ownsCurrent,
-                retainedParents);
+            var segment = segments[i];
+            current = LateGet(current, segment.Name)
+                ?? throw new HostAdapterException("com_null_intermediate",
+                    $"COM path '{path}' resolved '{segment.Name}' to null.",
+                    retryable: false, ExecutionState.Started);
+            Track(current, root, owned);
+            if (segment.Index is { } index)
+            {
+                current = LateCall(current, "Item", [index + 1])
+                    ?? throw new HostAdapterException("com_null_indexed_item",
+                        $"COM path '{path}' index [{index}] resolved to null.",
+                        retryable: false, ExecutionState.Started);
+                Track(current, root, owned);
+            }
         }
+        return current;
     }
 
     private static object? LateGet(object target, string member)
     {
         try
         {
-            var getter = Getters.GetOrAdd(member, BuildGetter);
-            return IllustratorComInterop.RetryRead(
-                () => getter(target));
+            if (Getters.TryGetValue(member, out var getter))
+                return IllustratorComInterop.RetryRead(() => getter(target));
+
+            getter = BuildGetter(member);
+            var result = IllustratorComInterop.RetryRead(() => getter(target));
+            // Cache only successful resolutions. Arbitrary invalid caller paths
+            // must not permanently retain compiled dynamic call sites.
+            lock (GetterCacheGate)
+            {
+                if (Getters.Count < MaxCachedGetters)
+                    Getters.TryAdd(member, getter);
+            }
+            return result;
         }
         catch (RuntimeBinderException ex)
         {
@@ -277,40 +215,33 @@ internal static class IllustratorComReadBridge
     {
         if (argsElement.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null)
             return [];
-
         if (argsElement.ValueKind != JsonValueKind.Array)
-            throw new ArgumentException(
-                "'args' must be a JSON array.");
+            throw new ArgumentException("'args' must be a JSON array.");
 
-        return argsElement
-            .EnumerateArray()
-            .Select(JsonToClr)
-            .ToArray();
-    }
+        var count = argsElement.GetArrayLength();
+        if (count > IllustratorComMutationBridge.MaxCallArguments)
+            throw new ArgumentException("COM read-call argument count exceeds the runtime limit.");
 
-    private static object? JsonToClr(JsonElement value) =>
-        value.ValueKind switch
+        var result = new object?[count];
+        var budget = IllustratorComMutationBridge.MaxArrayElements;
+        var i = 0;
+        foreach (var arg in argsElement.EnumerateArray())
         {
-            JsonValueKind.Null => null,
-            JsonValueKind.String => value.GetString(),
-            JsonValueKind.True => true,
-            JsonValueKind.False => false,
-            JsonValueKind.Number when value.TryGetInt32(out var int32) => int32,
-            JsonValueKind.Number when value.TryGetInt64(out var int64) => int64,
-            JsonValueKind.Number => value.GetDouble(),
-            JsonValueKind.Array => value
-                .EnumerateArray()
-                .Select(JsonToClr)
-                .ToArray(),
-            _ => throw new ArgumentException(
-                "COM read-call arguments support only JSON null, strings, booleans, numbers, and arrays.")
-        };
+            if (!IllustratorComMutationBridge.TryConvertValue(
+                    arg, $"args[{i}]", 0, ref budget, out result[i], out var error))
+                throw new ArgumentException(error!.Message);
+            i++;
+        }
+        return result;
+    }
 
     private static object? ToPlain(
         object? value,
         object root,
-        int depth)
+        int depth, HashSet<object> owned, ref int budget)
     {
+        if (value is double d && !double.IsFinite(d)) return d.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (value is float f && !float.IsFinite(f)) return f.ToString(System.Globalization.CultureInfo.InvariantCulture);
         if (value is null ||
             value is string ||
             value is bool ||
@@ -334,13 +265,21 @@ internal static class IllustratorComReadBridge
 
         if (value is Array array)
         {
+            if (depth >= 16 || array.Length > budget)
+                return new Dictionary<string, object?> { ["_comType"] = typeof(Array).FullName, ["_length"] = array.Length, ["_truncated"] = true };
+            budget -= array.Length;
             var result = new object?[array.Length];
-            var lower = array.GetLowerBound(0);
-
-            for (var i = 0; i < array.Length; i++)
-                result[i] = ToPlain(array.GetValue(lower + i), root, depth + 1);
-
-            return result;
+            var i = 0;
+            foreach (var element in array)
+                result[i++] = ToPlain(element, root, depth + 1, owned, ref budget);
+            return array.Rank == 1 ? result : new Dictionary<string, object?>
+            {
+                ["_comType"] = typeof(Array).FullName,
+                ["_dimensions"] = Enumerable.Range(0, array.Rank).Select(array.GetLength).ToArray(),
+                ["_lowerBounds"] = Enumerable.Range(0, array.Rank).Select(array.GetLowerBound).ToArray(),
+                ["_length"] = array.Length,
+                ["items"] = result
+            };
         }
 
         if (!Marshal.IsComObject(value))
@@ -355,41 +294,35 @@ internal static class IllustratorComReadBridge
             };
         }
 
-        try
+        Track(value, root, owned);
+        if (depth >= 3)
         {
-            if (depth >= 3)
-            {
-                return new Dictionary<string, object?>
-                {
-                    ["_comType"] = value.GetType().FullName ?? value.GetType().Name
-                };
-            }
-
-            var summary = new Dictionary<string, object?>
+            return new Dictionary<string, object?>
             {
                 ["_comType"] = value.GetType().FullName ?? value.GetType().Name
             };
-
-            TryAddPrimitive(summary, value, "Name", "name");
-            TryAddPrimitive(summary, value, "Count", "count");
-            TryAddPrimitive(summary, value, "Length", "length");
-            TryAddPrimitive(summary, value, "Version", "version");
-            TryAddPrimitive(summary, value, "Uuid", "uuid");
-            TryAddPrimitive(summary, value, "PageItemType", "pageItemType");
-
-            return summary;
         }
-        finally
+
+        var summary = new Dictionary<string, object?>
         {
-            IllustratorComInterop.Release(value);
-        }
+            ["_comType"] = value.GetType().FullName ?? value.GetType().Name
+        };
+
+        TryAddPrimitive(summary, value, "Name", "name", root, owned);
+        TryAddPrimitive(summary, value, "Count", "count", root, owned);
+        TryAddPrimitive(summary, value, "Length", "length", root, owned);
+        TryAddPrimitive(summary, value, "Version", "version", root, owned);
+        TryAddPrimitive(summary, value, "Uuid", "uuid", root, owned);
+        TryAddPrimitive(summary, value, "PageItemType", "pageItemType", root, owned);
+
+        return summary;
     }
 
     private static void TryAddPrimitive(
         IDictionary<string, object?> summary,
         object target,
         string member,
-        string key)
+        string key, object root, HashSet<object> owned)
     {
         try
         {
@@ -410,12 +343,16 @@ internal static class IllustratorComReadBridge
                 value is double ||
                 value is decimal)
             {
-                summary[key] = value;
+                summary[key] = value switch
+                {
+                    double d when !double.IsFinite(d) => d.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    float f when !float.IsFinite(f) => f.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    _ => value
+                };
                 return;
             }
 
-            if (Marshal.IsComObject(value))
-                IllustratorComInterop.Release(value);
+            if (value is not null) Track(value, root, owned);
         }
         catch (HostAdapterException ex) when (!ex.Retryable)
         {
@@ -424,60 +361,16 @@ internal static class IllustratorComReadBridge
     }
 
 
-    private static bool IsOwnedTransient(
-        object value,
-        object root) =>
-        Marshal.IsComObject(value) &&
-        !ReferenceEquals(value, root);
-
-    private static void ReleaseIfOwned(
-        object value,
-        bool owned)
+    private static void Track(object value, object root, HashSet<object> owned)
     {
-        if (owned)
+        if (Marshal.IsComObject(value) && !ReferenceEquals(value, root))
+            owned.Add(value);
+    }
+
+    private static void ReleaseOwned(HashSet<object> owned)
+    {
+        foreach (var value in owned)
             IllustratorComInterop.Release(value);
-    }
-
-    private static void ReleaseIfOwnedAndDifferent(
-        object value,
-        bool owned,
-        object? next)
-    {
-        if (owned && !ReferenceEquals(value, next))
-            IllustratorComInterop.Release(value);
-    }
-
-    private static void RetainIfOwnedAndDifferent(
-        ICollection<object> retained,
-        object value,
-        bool owned,
-        object? next)
-    {
-        if (!owned ||
-            ReferenceEquals(value, next) ||
-            retained.Any(existing => ReferenceEquals(existing, value)))
-            return;
-
-        retained.Add(value);
-    }
-
-    private static void ReleaseOperationChain(
-        object current,
-        bool ownsCurrent,
-        IReadOnlyList<object> retained)
-    {
-        var released = new HashSet<object>(
-            ReferenceEqualityComparer.Instance);
-
-        if (ownsCurrent && released.Add(current))
-            IllustratorComInterop.Release(current);
-
-        for (var i = retained.Count - 1; i >= 0; i--)
-        {
-            var value = retained[i];
-            if (released.Add(value))
-                IllustratorComInterop.Release(value);
-        }
     }
 
     private static HostAdapterException MemberFailure(

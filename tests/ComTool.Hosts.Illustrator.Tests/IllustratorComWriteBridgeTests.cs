@@ -20,7 +20,7 @@ public sealed class IllustratorComWriteBridgeTests
         Assert.Equal(
             "document.artboard.active.name",
             target.Key);
-        Assert.Equal("Name", target.Member);
+        Assert.Equal("name", target.Member);
         Assert.Equal("string", target.ValueType);
         Assert.Equal("value", target.ValueProperty);
         Assert.Equal("name", target.ValueMember);
@@ -64,13 +64,15 @@ public sealed class IllustratorComWriteBridgeTests
             JsonSerializer.Serialize(hostile));
 
         Assert.Contains(
-            "__ct_ab.Name=__ct_v;",
+            "__ct_ab.name=__ct_v;",
             body,
             StringComparison.Ordinal);
         Assert.Contains(
             "var __ct_v=ESON.parse(",
             body,
             StringComparison.Ordinal);
+
+        Assert.Contains("ESON.parse(" + JsonSerializer.Serialize(JsonSerializer.Serialize(hostile)) + ")", body, StringComparison.Ordinal);
 
         // The hostile payload is carried as JSON string data that is parsed
         // by ESON; it never becomes bare executable script because the
@@ -100,11 +102,11 @@ public sealed class IllustratorComWriteBridgeTests
             body,
             StringComparison.Ordinal);
         Assert.Contains(
-            "artboards.getActiveArtboard()",
+            "artboards.getActiveArtboardIndex()",
             body,
             StringComparison.Ordinal);
         Assert.Contains(
-            "return {kind:'set',name:String(__ct_ab.name)};",
+            "return {kind:'set',document:String(__ct_ab.name)};",
             body,
             StringComparison.Ordinal);
     }

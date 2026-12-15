@@ -10,6 +10,7 @@ public sealed class RuntimePipeClient : IAsyncDisposable
     private readonly LengthPrefixedFramedStream _framed;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private int _disposed;
+    private int _faulted;
 
     private RuntimePipeClient(
         NamedPipeClientStream pipe,
@@ -55,23 +56,30 @@ public sealed class RuntimePipeClient : IAsyncDisposable
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        ThrowIfDisposed();
+        ThrowIfUnavailable();
 
         ProtocolJson.ValidateRequest(request);
+        var payload = ProtocolJson.SerializeUtf8(request);
+        if (payload.Length > _framed.MaxFrameBytes)
+            throw new InvalidDataException("Runtime request exceeds the maximum frame size.");
 
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         var dispatchBegan = false;
         try
         {
+            // A previous holder may have faulted the ordered connection while
+            // this request was queued. Recheck before writing any bytes.
+            ThrowIfUnavailable();
             using var operationCts =
                 CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             if (timeout is { } operationTimeout)
                 operationCts.CancelAfter(operationTimeout);
 
+            operationCts.Token.ThrowIfCancellationRequested();
             dispatchBegan = true;
             await _framed
                 .WriteAsync(
-                    ProtocolJson.SerializeUtf8(request),
+                    payload,
                     operationCts.Token)
                 .ConfigureAwait(false);
 
@@ -96,6 +104,9 @@ public sealed class RuntimePipeClient : IAsyncDisposable
         }
         catch (Exception ex) when (dispatchBegan)
         {
+            // An interrupted ordered stream can still contain an old response
+            // or partial frame. It cannot safely carry another request.
+            Volatile.Write(ref _faulted, 1);
             throw new RuntimeRequestInterruptedException(
                 request,
                 ex);
@@ -111,13 +122,16 @@ public sealed class RuntimePipeClient : IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
-        _gate.Dispose();
-        await _framed.DisposeAsync().ConfigureAwait(false);
+        // Close the pipe to interrupt any active operation. Do not dispose the
+        // managed-only semaphore while a queued/active caller may release it.
         await _pipe.DisposeAsync().ConfigureAwait(false);
+        await _framed.DisposeAsync().ConfigureAwait(false);
     }
 
-    private void ThrowIfDisposed() =>
-        ObjectDisposedException.ThrowIf(
-            Volatile.Read(ref _disposed) != 0,
-            this);
+    private void ThrowIfUnavailable()
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (Volatile.Read(ref _faulted) != 0)
+            throw new InvalidOperationException("Runtime pipe is faulted after an interrupted request; connect a new client before submitting another request.");
+    }
 }

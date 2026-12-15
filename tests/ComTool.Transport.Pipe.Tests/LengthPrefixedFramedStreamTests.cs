@@ -134,6 +134,75 @@ public sealed class LengthPrefixedFramedStreamTests
             async () => await writer.WriteAsync(ReadOnlyMemory<byte>.Empty));
     }
 
+    [Fact]
+    public async Task CancelledPartialHeaderRetiresBothDirections()
+    {
+        await using var pair = await PipePair.CreateAsync();
+        await using var reader = new LengthPrefixedFramedStream(pair.Server, leaveOpen: true);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+        var pending = reader.ReadAsync(timeout.Token).AsTask();
+        await pair.Client.WriteAsync(new byte[] { 4, 0 });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
+        await Assert.ThrowsAsync<IOException>(async () => await reader.ReadAsync());
+        await Assert.ThrowsAsync<IOException>(async () => await reader.WriteAsync("x"u8.ToArray()));
+    }
+
+    [Fact]
+    public async Task PreCancelledReadAndWriteDoNotRetireStream()
+    {
+        await using var pair = await PipePair.CreateAsync();
+        await using var reader = new LengthPrefixedFramedStream(pair.Server, leaveOpen: true);
+        await using var writer = new LengthPrefixedFramedStream(pair.Client, leaveOpen: true);
+        var cancelled = new CancellationToken(true);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            async () => await reader.ReadAsync(cancelled));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            async () => await writer.WriteAsync("x"u8.ToArray(), cancelled));
+        var pending = reader.ReadAsync().AsTask();
+        await writer.WriteAsync("valid"u8.ToArray());
+        using var frame = await pending;
+        Assert.Equal("valid", Encoding.UTF8.GetString(frame.Span));
+    }
+
+    [Fact]
+    public void TruncatedSyncPayloadRetiresStream()
+    {
+        using var stream = new MemoryStream();
+        stream.Write(new byte[] { 4, 0, 0, 0, 1 });
+        stream.Position = 0;
+        var framed = new LengthPrefixedFramedStream(stream, leaveOpen: true);
+        Assert.Throws<EndOfStreamException>(() => framed.Read());
+        Assert.Throws<IOException>(() => framed.Read());
+        Assert.Throws<IOException>(() => framed.Write(new byte[] { 1 }));
+    }
+    [Fact]
+    public async Task PartialWriteFaultRetiresStreamWithoutRetry()
+    {
+        using var stream = new FaultAfterHeaderStream();
+        await using var framed = new LengthPrefixedFramedStream(stream, leaveOpen: true);
+        await Assert.ThrowsAsync<IOException>(
+            async () => await framed.WriteAsync("payload"u8.ToArray()));
+        Assert.Equal(5, stream.Length);
+        await Assert.ThrowsAsync<IOException>(
+            async () => await framed.WriteAsync("retry"u8.ToArray()));
+        Assert.Equal(5, stream.Length);
+        Assert.Throws<IOException>(() => framed.Read());
+    }
+
+    private sealed class FaultAfterHeaderStream : MemoryStream
+    {
+        private int _writes;
+
+        public override ValueTask WriteAsync(
+            ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (++_writes == 1)
+                return base.WriteAsync(buffer, cancellationToken);
+
+            base.Write(buffer.Span[..1]);
+            return ValueTask.FromException(new IOException("Synthetic partial write"));
+        }
+    }
     private sealed class PipePair : IAsyncDisposable
     {
         private PipePair(

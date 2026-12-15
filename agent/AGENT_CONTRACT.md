@@ -22,10 +22,10 @@ For a new Adobe task:
 
 1. `ComTool.Cli.exe health`
 2. `ComTool.Cli.exe probe`
-3. inspect `core.operations.list`
+3. search `core.operations.search` with intent and optional filters; use `core.operations.list` only when exhaustive discovery is needed
 4. inspect `core.operation.describe` for relevant operations
 5. `ComTool.Cli.exe targets`
-6. query `core.target.capabilities` for the exact target generation
+6. query `core.target.operations.search` or `core.target.capabilities` for the exact target generation; capability advertisements may be cached and do not certify dispatch readiness
 7. query `core.operation.examples` when an input shape is unfamiliar
 8. execute the least-powerful operation that satisfies the task
 
@@ -70,7 +70,7 @@ For Illustrator, prefer typed `illustrator.*` operations over generic
 
 The live operation catalog owns mutation class, target requirements, lease
 requirements, execution scope, and mutation-resolution policy. Agent
-confidence does not override runtime policy.
+confidence does not override runtime policy. Search results are catalog-only; a fixed read-only classification is not a guarantee that every runtime operation is free of internal state changes.
 
 ## Strong target identity
 
@@ -119,7 +119,7 @@ not introduce a second COM implementation.
 When information differs, prefer:
 
 1. `core.target.capabilities` for the exact live target;
-2. `core.operations.list` / `core.operation.describe`;
+2. `core.operations.search` / `core.operations.list` / `core.operation.describe`;
 3. `core.adobe.probe`;
 4. the checked-in operation registry;
 5. prose documentation.
@@ -133,4 +133,4 @@ Before reporting completion, verify:
 - required lease was held;
 - ambiguous execution was not silently replayed;
 - requested postconditions were observed;
-- owned leases/sessions/private runtimes were released.
+- owned leases/sessions/private runtimes were released when safe; ambiguous mutations retain the exact recovery identity and lease rather than being automatically cleaned up.
