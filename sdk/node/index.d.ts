@@ -711,6 +711,8 @@ export class ComToolTargetSession {
     args?: unknown[],
     options?: SessionExecuteOptions
   ): Promise<OperationResult<T>>;
+  comSet<T = unknown>(path: string, value: unknown, options?: SessionExecuteOptions): Promise<OperationResult<T>>;
+  comCall<T = unknown>(path: string, args?: unknown[], options?: SessionExecuteOptions): Promise<OperationResult<T>>;
   pluginMessage(
     plugin: string,
     selector: string,

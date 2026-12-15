@@ -67,24 +67,27 @@ const session = await runner.openSession({ host: 'illustrator' });
 
 const snapshot = await session.snapshot();
 
-const lease = await session.acquireLease({ ttlMs: 300_000 });
+await session.acquireLease({ ttlMs: 300_000 });
 try {
   const test = await session.testEval({
     source: '6*7',
     expected: 42
   });
 
-  const future = await session.execute(
-    'plugin.future.debug.inspect',
-    { address: 0x1234 }
-  );
+  if (test.ambiguous || test.cleanupError || !test.operation) {
+    // Inspect the exact request/incident before releasing or retrying.
+    console.error('Inspect recovery state:', test.requestId, test.classification);
+  } else {
+    await session.releaseLease();
+  }
 } finally {
-  await session.releaseLease();
+  // Closing the client is not a lease release or mutation cancellation.
   await runner.close();
 }
 ```
-
 A bound lease is attached to generic target-session operations unless `useLease: false` is explicitly requested. Conflicting lease IDs are rejected locally. Session lease management is intentionally explicit: an ambiguous mutation does not cause automatic release, cancellation, reconciliation, or replay.
+
+Lease transitions must be awaited before issuing lease-bound work or rebinding. Target descriptors returned by the session are defensive snapshots. Finish in-flight mutations and inspect ambiguous outcomes before explicitly releasing a lease. The thin mutation helpers `comSet(path, value, options)` and `comCall(path, args, options)` require a bound lease and submit exactly one canonical operation.
 
 Current thin read conveniences are `status()`, `snapshot()`, `capabilities()`, `comGet()`, and `comCallRead()`. `pluginMessage(plugin, selector, input)` is the thin native plug-in RPC convenience: it requires an explicitly bound lease and delegates one `plugin.message` request to RuntimeHost; it does not load a plug-in, speak Illustrator COM, or retry a submitted call from Node. `runFile()`, `runEval()`, `testFile()`, and `testEval()` reuse the same bound target and lease. `refreshTarget()` re-reads the exact strong target ID and rejects silent process-generation substitution.
 

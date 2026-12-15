@@ -200,8 +200,9 @@ public sealed class NdjsonServer
         }
         finally
         {
-            if (cancellationToken.IsCancellationRequested)
-                runCts.Cancel();
+            // On normal EOF all requests have already settled. On input or
+            // output failure, cancel pending waits rather than hanging teardown.
+            runCts.Cancel();
 
             try
             {
@@ -342,6 +343,12 @@ public sealed class NdjsonServer
                     result,
                     cancellationToken)
                 .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException ex) when (!cancellationToken.IsCancellationRequested)
+        {
+            // A dispatcher-local cancellation without a response is a channel
+            // fault, not a successful request or permission to replay it.
+            throw new IOException("Dispatcher cancelled without returning an operation result.", ex);
         }
         finally
         {

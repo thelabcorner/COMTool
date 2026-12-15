@@ -135,6 +135,9 @@ async function exercise(client: ComToolClient, target: TargetDescriptor) {
 
   const lease = await session.acquireLease({ ttlMs: 300_000 });
   lease.id;
+  const set: OperationResult = await session.comSet("ActiveDocument.Name", "example");
+  const call: OperationResult = await session.comCall("ActiveDocument.Save", [], { id: "types-call" });
+  void set; void call;
 
   const pluginMessage = await session.pluginMessage(
     'ExamplePlugin',

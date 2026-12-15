@@ -14,6 +14,7 @@ import test from 'node:test';
 import {
   ComToolClient,
   ComToolRunner,
+  ComToolTargetSession,
   ComToolTransportError,
   resolveLocalComToolLayout,
   terminateHostGeneration,
@@ -1130,4 +1131,71 @@ test('target debugger session remains pure orchestration over target-bound gener
   } finally {
     await runner.close();
   }
+});
+
+test('target session fences lease transitions and protects generation identity', async () => {
+  const descriptor = {
+    target: { host: 'illustrator', id: 'illustrator:original' },
+    identity: { processId: 7, processStartedAt: '2026-01-01T00:00:00Z' },
+    running: true
+  };
+  let settleAcquire;
+  let settleRelease;
+  let acquisitionCount = 0;
+  const sent = [];
+  const runner = {
+    client: { execute: async (...args) => { sent.push(args); return { ok: true }; } },
+    acquireLease: () => {
+      acquisitionCount++;
+      return new Promise(resolve => { settleAcquire = resolve; });
+    },
+    releaseLease: () => new Promise(resolve => { settleRelease = resolve; }),
+    renewLease: async () => ({ id: 'different' })
+  };
+  const session = new ComToolTargetSession(runner, descriptor);
+  descriptor.target.id = 'mutated';
+  session.target.target.id = 'mutated-again';
+  session.identity.processId = 9;
+  assert.equal(session.target.target.id, 'illustrator:original');
+  assert.equal(session.identity.processId, 7);
+  const acquiring = session.acquireLease();
+  await assert.rejects(session.acquireLease(), /transition is in progress/);
+  assert.throws(() => session.bindLease('other'), /transition is in progress/);
+  await assert.rejects(session.execute('com.get', { path: 'Version' }), /transition is in progress/);
+  await session.execute('com.get', { path: 'Version' }, { useLease: false });
+  assert.equal(acquisitionCount, 1);
+  settleAcquire({ id: 'lease-one' });
+  await acquiring;
+  await assert.rejects(session.renewLease(), /different lease identity/);
+  assert.equal(session.leaseId, 'lease-one');
+  assert.throws(() => session.bindLease('other'), /Unbind or release/);
+  const releasing = session.releaseLease();
+  assert.throws(() => session.unbindLease(), /transition is in progress/);
+  await assert.rejects(session.comCall('Document.Save'), /transition is in progress/);
+  settleRelease({ ok: true });
+  await releasing;
+  assert.equal(session.leaseId, null);
+  await assert.rejects(session.comSet('Name', 'x'), /no bound lease/);
+  assert.equal(sent.length, 1);
+});
+
+test('target session typed COM mutations use exact operation and bound lease', async () => {
+  const sent = [];
+  const session = new ComToolTargetSession({
+    client: { execute: async (...args) => { sent.push(args); return { ok: true }; } }
+  }, {
+    target: { host: 'illustrator', id: 'illustrator:original' },
+    identity: { processId: 7, processStartedAt: '2026-01-01T00:00:00Z' }
+  }, { leaseId: 'lease-one' });
+  await session.comSet('ActiveDocument.Name', null, { id: 'set-1', useLease: false });
+  await session.comCall('ActiveDocument.Save', [], { id: 'call-1' });
+  assert.equal(sent[0][0], 'com.set');
+  assert.deepEqual(sent[0][1], { path: 'ActiveDocument.Name', value: null });
+  assert.equal(sent[0][2].policy.leaseId, 'lease-one');
+  assert.equal(sent[1][0], 'com.call');
+  assert.equal(sent[1][2].id, 'call-1');
+  await assert.rejects(session.comSet('Name', undefined), /value must be provided/);
+  await assert.rejects(session.comCall('Save', {}), /args must be an array/);
+  await assert.rejects(session.comCall('Save', [], { policy: { leaseId: 'wrong' } }), /conflicts/);
+  assert.equal(sent.length, 2);
 });

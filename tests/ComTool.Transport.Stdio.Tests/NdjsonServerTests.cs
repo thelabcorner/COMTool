@@ -222,6 +222,46 @@ public sealed class NdjsonServerTests
             ids.Order());
     }
 
+    [Fact]
+    public async Task DispatcherLocalCancellationFailsChannelInsteadOfDroppingResponse()
+    {
+        await using var input = new MemoryStream(Encoding.UTF8.GetBytes(Join(Request("cancel", "null"))));
+        await using var output = new MemoryStream();
+        var server = new NdjsonServer(new LocallyCancelledDispatcher());
+        var error = await Assert.ThrowsAsync<IOException>(() =>
+            server.RunAsync(input, output).WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.Contains("cancelled without returning", error.Message);
+        Assert.Equal(0, output.Length);
+    }
+
+    [Fact]
+    public async Task InputFaultCancelsPendingDispatcherWait()
+    {
+        var dispatcher = new BlockingDispatcher();
+        await using var input = new FaultAfterFrameStream(Encoding.UTF8.GetBytes(Join(Request("slow", "null"))));
+        await using var output = new MemoryStream();
+        var server = new NdjsonServer(dispatcher);
+        var error = await Assert.ThrowsAsync<IOException>(() =>
+            server.RunAsync(input, output).WaitAsync(TimeSpan.FromSeconds(3)));
+        Assert.Equal("synthetic input fault", error.Message);
+        Assert.True(dispatcher.SlowEntered.Task.IsCompleted);
+    }
+
+    private sealed class LocallyCancelledDispatcher : IOperationDispatcher
+    {
+        public ValueTask<OperationResult> ExecuteAsync(OperationRequest request,
+            CancellationToken cancellationToken = default) =>
+            ValueTask.FromCanceled<OperationResult>(new CancellationToken(true));
+    }
+
+    private sealed class FaultAfterFrameStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer,
+            CancellationToken cancellationToken = default) =>
+            Position == Length
+                ? ValueTask.FromException<int>(new IOException("synthetic input fault"))
+                : base.ReadAsync(buffer, cancellationToken);
+    }
     private static string Request(string id, string inputJson) =>
         $"{{\"protocolVersion\":1,\"id\":\"{id}\",\"operation\":\"core.echo\",\"input\":{inputJson}}}";
 
