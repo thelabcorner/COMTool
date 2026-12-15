@@ -56,6 +56,7 @@ public sealed class LengthPrefixedFramedStream : IAsyncDisposable
         _writeGate.Wait();
         try
         {
+            ThrowIfDisposed();
             BinaryPrimitives.WriteInt32LittleEndian(
                 _writeHeader,
                 payload.Length);
@@ -124,6 +125,7 @@ public sealed class LengthPrefixedFramedStream : IAsyncDisposable
         await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            ThrowIfDisposed();
             BinaryPrimitives.WriteInt32LittleEndian(
                 _writeHeader,
                 payload.Length);
@@ -197,8 +199,9 @@ public sealed class LengthPrefixedFramedStream : IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
-        _writeGate.Dispose();
-
+        // The semaphore owns no unmanaged handle (AvailableWaitHandle is
+        // never accessed). Disposing it concurrently with a writer's finally
+        // would mask the original transport error or strand queued writers.
         if (!_leaveOpen)
             await _stream.DisposeAsync().ConfigureAwait(false);
     }

@@ -491,9 +491,80 @@ public sealed class RuntimePipeTests
             request.Id,
             ex.RequestId);
 
+        // A new request on this connection could consume the late reply,
+        // especially if the caller reused the same correlation ID.
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            client.ExecuteAsync(request));
+
         await Task.Delay(250);
         serverCts.Cancel();
         await serverTask;
+    }
+
+    [Fact]
+    public async Task OversizedRequestDoesNotPoisonHealthyConnection()
+    {
+        var pipeName = UniquePipe();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var server = new RuntimePipeServer(
+            (request, _) => Task.FromResult(Success(request, ProtocolValue.FromString("ok"))),
+            pipeName);
+        var serverTask = server.RunAsync(cts.Token);
+        try
+        {
+            await using var client = await RuntimePipeClient.ConnectAsync(pipeName);
+            using var large = JsonDocument.Parse("\"" + new string('x', 1024 * 1024) + "\"");
+            var oversized = Request("too-large", "core.test") with { Input = large.RootElement.Clone() };
+            await Assert.ThrowsAsync<InvalidDataException>(() => client.ExecuteAsync(oversized));
+            var result = await client.ExecuteAsync(Request("after-large", "core.test"), cancellationToken: cts.Token);
+            Assert.True(result.Ok);
+        }
+        finally
+        {
+            cts.Cancel();
+            await serverTask;
+        }
+    }
+
+    [Fact]
+    public async Task PoolDoesNotRecacheActiveConnectionFromInvalidatedGeneration()
+    {
+        var pipeName = UniquePipe();
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        await using var pipeA = new NamedPipeServerStream(pipeName, PipeDirection.InOut,
+            2, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var acceptingA = pipeA.WaitForConnectionAsync(cts.Token);
+        await using var pool = await RuntimePipeClientPool.ConnectAsync(pipeName, cancellationToken: cts.Token);
+        await acceptingA;
+        await using var framedA = new LengthPrefixedFramedStream(pipeA, leaveOpen: true);
+        var requestA = Request("active-old", "core.test");
+        var activeA = pool.ExecuteAsync(requestA, cancellationToken: cts.Token);
+        using (var frame = await framedA.ReadAsync(cts.Token))
+            Assert.Equal(requestA.Id, ProtocolJson.DeserializeRequest(frame.Span).Id);
+
+        await using var pipeB = new NamedPipeServerStream(pipeName, PipeDirection.InOut,
+            2, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var acceptingB = pipeB.WaitForConnectionAsync(cts.Token);
+        var requestB = Request("fault-old", "core.test");
+        var activeB = pool.ExecuteAsync(requestB, cancellationToken: cts.Token);
+        await acceptingB;
+        await using var framedB = new LengthPrefixedFramedStream(pipeB, leaveOpen: true);
+        using (var frame = await framedB.ReadAsync(cts.Token))
+            Assert.Equal(requestB.Id, ProtocolJson.DeserializeRequest(frame.Span).Id);
+
+        await framedB.WriteAsync(ProtocolJson.SerializeUtf8(
+            Success(requestB with { Id = "wrong-id" }, ProtocolValue.FromString("bad"))), cts.Token);
+        await Assert.ThrowsAsync<RuntimeRequestInterruptedException>(() => activeB);
+
+        await framedA.WriteAsync(ProtocolJson.SerializeUtf8(
+            Success(requestA, ProtocolValue.FromString("ok"))), cts.Token);
+        Assert.True((await activeA).Ok);
+        // Success is delivered, but the connection belongs to a retired pool
+        // generation and must close instead of becoming idle again.
+        await Assert.ThrowsAnyAsync<IOException>(async () =>
+        {
+            using var unexpected = await framedA.ReadAsync(cts.Token);
+        });
     }
 
     private static OperationRequest Request(string id, string operation)
