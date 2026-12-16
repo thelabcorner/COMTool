@@ -224,6 +224,15 @@ public sealed class IllustratorScriptEvalTests
     }
 
     [Fact]
+    public void EsonPresenceProbeExpandsEveryPlaceholder()
+    {
+        var probe = IllustratorScriptEval.EsonPresenceProbeSource;
+        Assert.DoesNotContain("__CT_ESON_", probe, StringComparison.Ordinal);
+        Assert.Contains("g.__comtool_v2_eson;", probe, StringComparison.Ordinal);
+        Assert.Contains("g.__comtool_v2_eson_sha256===\'" + IllustratorEsonRuntime.ExpectedSha256 + "\'", probe, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void EsonInstallerPromotesCanonicalRuntimeToNamespacedEngineState()
     {
         var installer =
