@@ -1,104 +1,37 @@
 param(
-    [switch]$Check
+    [switch]$Check,
+    [string]$Source = ""
 )
-
 $ErrorActionPreference = "Stop"
-
-# Compute SHA-256 without relying on cmdlet auto-loading. MSBuild's Exec
-# host can launch Windows PowerShell without a usable module path, which
-# makes Get-FileHash unresolvable; the BCL path is always available.
-function Get-Sha256Hex {
-    param([Parameter(Mandatory = $true)][string]$Path)
-
+function Get-Sha256Hex([string]$Path) {
     $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $bytes = $sha.ComputeHash([System.IO.File]::ReadAllBytes($Path))
-    }
-    finally {
-        $sha.Dispose()
-    }
-
-    $builder = [System.Text.StringBuilder]::new($bytes.Length * 2)
-    foreach ($byte in $bytes) {
-        [void]$builder.Append($byte.ToString("x2"))
-    }
-
-    return $builder.ToString()
+    try { return ([BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($Path)))).Replace("-", "").ToLowerInvariant() }
+    finally { $sha.Dispose() }
 }
-
 $projectRoot = Split-Path -Parent $PSScriptRoot
-$scriptsRoot = Resolve-Path (Join-Path $projectRoot "..")
-$source = Join-Path $scriptsRoot "eson\dist\vendor-eson-runtime.js"
-$destination = Join-Path $projectRoot "src\ComTool.Hosts.Illustrator\Assets\eson-runtime.js"
+$assets = Join-Path $projectRoot "src\ComTool.Hosts.Illustrator\Assets"
+$destination = Join-Path $assets "eson-runtime.js"
+$pin = Get-Content -Raw (Join-Path $assets "eson-runtime.provenance.json") | ConvertFrom-Json
 $runtimeSource = Join-Path $projectRoot "src\ComTool.Hosts.Illustrator\IllustratorEsonRuntime.cs"
-
-if (-not (Test-Path $source)) {
-    throw "Canonical ESON runtime not found at $source. Build the sibling eson project first."
+$sourceText = [IO.File]::ReadAllText($runtimeSource)
+$pinRegex = [regex]::new('(ExpectedSha256\s*=\s*\r?\n\s*")[0-9a-f]{64}(")')
+if (-not $pinRegex.IsMatch($sourceText)) { throw "Could not locate ExpectedSha256." }
+if ($pin.sha256 -notmatch '^[0-9a-f]{64}$') { throw "Invalid ESON provenance digest." }
+function Assert-PinnedAsset([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Missing ESON asset: $Path" }
+    if ((Get-Item -LiteralPath $Path).Length -ne $pin.bytes -or (Get-Sha256Hex $Path) -ne $pin.sha256) {
+        throw "ESON asset does not match pinned release $($pin.tag): $Path"
+    }
 }
-
-$sourceHash = Get-Sha256Hex -Path $source
-
 if ($Check) {
-    if (-not (Test-Path $destination)) {
-        throw "Embedded ESON runtime is missing at $destination. Run scripts/sync-eson.ps1."
-    }
-
-    $destinationHash = Get-Sha256Hex -Path $destination
-    if ($destinationHash -ne $sourceHash) {
-        throw "Embedded ESON runtime drifted from the canonical build. expected=$sourceHash actual=$destinationHash. Run scripts/sync-eson.ps1."
-    }
-
-    $sourceText = Get-Content -Raw $runtimeSource
-    $match = [regex]::Match(
-        $sourceText,
-        'ExpectedSha256\s*=\s*\r?\n\s*"([0-9a-f]{64})"')
-    if (-not $match.Success) {
-        throw "Could not locate IllustratorEsonRuntime.ExpectedSha256."
-    }
-
-    $pinnedHash = $match.Groups[1].Value
-    if ($pinnedHash -ne $sourceHash) {
-        throw "IllustratorEsonRuntime.ExpectedSha256 is stale. expected=$sourceHash pinned=$pinnedHash. Run scripts/sync-eson.ps1."
-    }
-
-    [pscustomobject]@{
-        ok = $true
-        source = $source
-        embedded = $destination
-        sha256 = $sourceHash
-    } | ConvertTo-Json -Compress
-    exit 0
+    Assert-PinnedAsset $destination
+    if ($Source) { Assert-PinnedAsset $Source }
+    if (-not $sourceText.Contains('"' + $pin.sha256 + '"')) { throw "ExpectedSha256 drift from pinned release." }
+} else {
+    if (-not $Source) { $Source = Join-Path (Split-Path -Parent $projectRoot) "eson\dist\vendor-eson-runtime.js" }
+    Assert-PinnedAsset $Source
+    Copy-Item -LiteralPath $Source -Destination $destination -Force
+    $updated = $pinRegex.Replace($sourceText, [System.Text.RegularExpressions.MatchEvaluator]{param($m) $m.Groups[1].Value + $pin.sha256 + $m.Groups[2].Value}, 1)
+    [IO.File]::WriteAllText($runtimeSource, $updated, [Text.UTF8Encoding]::new($false))
 }
-
-Copy-Item -Path $source -Destination $destination -Force
-
-$sourceText = Get-Content -Raw $runtimeSource
-$pinPattern = '(ExpectedSha256\s*=\s*\r?\n\s*")[0-9a-f]{64}(")'
-$pinRegex = [regex]::new($pinPattern)
-$pinMatch = $pinRegex.Match($sourceText)
-if (-not $pinMatch.Success) {
-    throw "Could not locate IllustratorEsonRuntime.ExpectedSha256 before updating it."
-}
-
-$updated = [regex]::Replace(
-    $sourceText,
-    $pinPattern,
-    [System.Text.RegularExpressions.MatchEvaluator]{
-        param($match)
-        return $match.Groups[1].Value + $sourceHash + $match.Groups[2].Value
-    },
-    1)
-
-if ($updated -ne $sourceText) {
-    [System.IO.File]::WriteAllText(
-        $runtimeSource,
-        $updated,
-        [System.Text.UTF8Encoding]::new($false))
-}
-
-[pscustomobject]@{
-    ok = $true
-    source = $source
-    embedded = $destination
-    sha256 = $sourceHash
-} | ConvertTo-Json -Compress
+[pscustomobject]@{ok=$true;tag=$pin.tag;embedded=$destination;sha256=$pin.sha256} | ConvertTo-Json -Compress

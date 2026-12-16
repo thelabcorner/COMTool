@@ -310,7 +310,10 @@ internal static class IllustratorScriptEval
                typeof __ct_existing.stringify==='function'){
               return 'comtool-eson-ready';
             }
+            var __ct_had_eson=Object.prototype.hasOwnProperty.call(__ct_g,"ESON");
+            var __ct_previous_eson=__ct_g.ESON;
             var JSON={};
+            try{
             """ +
             IllustratorEsonRuntime.Source +
             """
@@ -334,6 +337,10 @@ internal static class IllustratorScriptEval
               return 'comtool-eson-ready';
             }
             return 'comtool-eson-install-failed';
+            }finally{
+              if(__ct_had_eson){__ct_g.ESON=__ct_previous_eson;}
+              else{delete __ct_g.ESON;}
+            }
             }());
             """
         )

@@ -255,6 +255,9 @@ public sealed class IllustratorScriptEvalTests
             "comtool-eson-ready",
             installer,
             StringComparison.Ordinal);
+        Assert.Contains("var __ct_previous_eson=__ct_g.ESON;", installer, StringComparison.Ordinal);
+        Assert.Contains("if(__ct_had_eson){__ct_g.ESON=__ct_previous_eson;}", installer, StringComparison.Ordinal);
+        Assert.Contains("else{delete __ct_g.ESON;}", installer, StringComparison.Ordinal);
     }
 
     [Theory]

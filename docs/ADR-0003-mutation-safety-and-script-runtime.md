@@ -120,15 +120,15 @@ Out-of-band means transport admission too, not only supervisor locking. NDJSON d
 
 ### 9. ESON is the canonical structured ExtendScript codec
 
-The Illustrator adapter embeds the canonical sibling ESON runtime build as a resource and verifies its SHA-256 at build time.
+The Illustrator adapter embeds the canonical ESON v1.4.1 release runtime as a resource and verifies its SHA-256 at build time.
 
 Current pinned runtime SHA-256:
 
 ```text
-51ce10b9a08fae7cfba495e264c4a87607c1a104c8b18b44f1b77e863fc24558
+db0a7b4fd65439c6405a7691524e0188bfd163b2c5a9ebc2b74a48b45a5034a2
 ```
 
-At runtime, V2 installs ESON once into a COM Tool-owned namespace on `$.global` and fingerprints the installed build. `script.eval` uses ESON for structured arguments and result/error envelopes.
+At runtime, V2 installs ESON once into a COM Tool-owned namespace on `$.global` and fingerprints the installed build. The installer restores the public ESON global on every exit, preserving application-owned facades. `script.eval` uses ESON for structured arguments and result/error envelopes.
 
 The high-frequency eval path deliberately uses the slim runtime build. ESPACK/native ESON acceleration is reserved for operations whose measured workload is parse-heavy enough to justify the additional cold-start/native state.
 

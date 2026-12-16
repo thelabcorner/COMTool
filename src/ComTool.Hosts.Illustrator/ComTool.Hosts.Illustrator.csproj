@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
     <ProjectReference Include="..\ComTool.Protocol\ComTool.Protocol.csproj" />
@@ -20,7 +20,7 @@
 
   <Target Name="VerifyCanonicalEsonRuntime"
           BeforeTargets="BeforeBuild"
-          Condition="Exists('$(MSBuildProjectDirectory)\..\..\..\eson\dist\vendor-eson-runtime.js')">
+          Condition="'$(OS)' == 'Windows_NT'">
     <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\..\..\scripts\sync-eson.ps1&quot; -Check"
           WorkingDirectory="$(MSBuildProjectDirectory)\..\.." />
   </Target>
