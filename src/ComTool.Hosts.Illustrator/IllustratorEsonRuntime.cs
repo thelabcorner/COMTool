@@ -9,7 +9,7 @@ internal static class IllustratorEsonRuntime
         "ComTool.Hosts.Illustrator.Assets.eson-runtime.js";
 
     internal const string ExpectedSha256 =
-        "51ce10b9a08fae7cfba495e264c4a87607c1a104c8b18b44f1b77e863fc24558";
+        "db0a7b4fd65439c6405a7691524e0188bfd163b2c5a9ebc2b74a48b45a5034a2";
 
     private static readonly Lazy<string> SourceLazy =
         new(LoadAndVerify, isThreadSafe: true);
